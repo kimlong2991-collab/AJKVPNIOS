@@ -1,0 +1,317 @@
+SUBSCRIPTION URL (your own script, no panel)
+Any https:// URL on your own server / hosting that returns the links, for example a PHP file:
+GET https://yourdomain.com/sub.php?token=USER1&hwid={hwid}
+(or an encrypted URL  ?e=<blob>  that hides the token, see ENCRYPTED SUBSCRIPTION URL)
+Reply 200, text/plain: one link per line (or the same text base64-encoded). Links are ajk://, and also vless:// / vmess://
+(the app converts them, see V2RAY below). Locked links ajk://L1. / ajk://L2. are accepted too.
+Only https:// is accepted (plain http:// is refused: the request carries the device ID). Redirects are followed. Max size 2 MB.
+Lines that are not links are ignored.
+The app does not need a panel: a PHP, Node, Python or static file all work. A complete PHP example is at the end.
+All link options (type, security, path, host, proxy, payload, resolver, pubkey ...) are in "AJK LINK OPTIONS" below.
+
+REQUEST HEADERS (from the app)
+x-hwid               device ID, AJK-XXXX-XXXX-XXXX-XXXX
+x-pubkey             device public key (for ajk://L2. locked links, see below)
+x-device-os          Android
+x-device-os-version  e.g. 14
+x-device-model       e.g. samsung SM-A546E
+x-app-version        e.g. 1.1.0
+{hwid} / {pubkey} in the URL are replaced by the same values.
+
+ENCRYPTED SUBSCRIPTION URL (hide the token in the URL):  https://yourdomain.com/sub.php?e=<blob>
+Instead of ?token=USER1 (readable, can be guessed or shared) you can give each customer a URL with ONE encrypted value:
+  https://yourdomain.com/?e=M5105R0EnvlFfaLjzNY9HqW8csZnZ26sZTb6Ugur-fQNEGc844FQ4PzZSC6sxtVneHxIXmpOVOUtbgJmTjy1ehN8mgnXheVQdh9zDBvgxBBwxDn-NcTTaw
+The app does not read the URL, it only needs https:// and it adds nothing to it: the URL is a black box that only YOUR script opens.
+(You may still add &hwid={hwid} / &pubkey={pubkey}; the app also sends them in the x-hwid / x-pubkey headers.)
+Format of e:  base64url, no padding, of   nonce[12] + AES-256-GCM(ciphertext + tag[16])
+  key        = SHA-256( UTF-8 of your URL secret )          (32 bytes, the secret stays on your server only)
+  nonce      = 12 random bytes, new for every URL
+  AAD        = "AJK-URL"
+  tag        = 128 bit
+  plaintext  = JSON  {"t":"USER1","x":<unix>}     t = the user token, x = optional end date of the URL itself (0 / missing = none)
+Safe: a changed or invented e fails the GCM check (the script answers 404), the token is never visible, and the URL can be
+withdrawn by changing the secret or by letting x pass. A customer can still share the URL, so keep the device limit (x-hwid).
+The functions url_seal() / url_open() and the use of ?e= are in the PHP example below ($URLKEY, $ENC_ONLY).
+To make the URL for a customer:  echo 'https://yourdomain.com/sub.php?e=' . url_seal(['t' => 'USER1', 'x' => 0], $URLKEY);
+
+DEVICE LIMIT
+Count distinct x-hwid per token in your script (file or database).
+Over the limit: reply 403 and a short plain text (first line only, max 120 chars, no HTML / no '<'), e.g.
+  Device limit reached
+The app shows that text to the user.
+
+EXPIRY
+Per link:   add &exp=<unix seconds> to the ajk:// link.
+Whole sub:  reply header  Subscription-Userinfo: expire=<unix seconds>
+            (used for links without exp=).
+The date is shown once, under the folder bar of the subscription folder (not on the server cards).
+After expiry the app refuses to connect with that server.
+
+EXPIRED SUBSCRIPTION (text entry)
+When the expiry date has passed, answer 200 (not 403) with ONE link that is only text:
+  ajk://expired@expired.invalid:80?type=ws&security=none&path=%2Fajk&lock=1&notice=1&exp=<unix>#Subscription%20expired%20%C2%B7%2012%20Dec%202026
+notice=1 makes the app list it as the red text  Subscription expired . date  (no latency test, no edit / share, it cannot connect).
+Keep sending Subscription-Userinfo: expire=<unix> too.
+When a subscription's end date arrives the app updates it; if the answer is still expired (or the old 403 "Subscription
+expired" text) ALL its servers are changed into that one text entry. It looks again every 15 minutes while the app is open,
+and tapping the text entry checks right away. When you extend the date in your script the real servers come back.
+
+HWID LOCK PER LINK
+Add &uuid=AJK-XXXX-XXXX-XXXX-XXXX to a link: only that device can import it.
+
+NAME
+Reply header  Profile-Title: Subscription
+(or  Profile-Title: base64:<base64 text>)
+Used as the folder name (max 40 chars) when the user did not type a name.
+Only  expire=  of Subscription-Userinfo is read (upload / download / total are ignored).
+
+LOCKED (ENCRYPTED) LINKS FOR SELLERS: ajk://L2.  (no key, no app rebuild)
+Hides host, secret and settings from the user. The app has its own key pair per install and sends the PUBLIC key:
+  header  x-pubkey: <base64url X.509 DER, 91 bytes>      (or {pubkey} in the URL)
+Your script encrypts every link to that public key; only that install can decrypt it. A seller never needs the app's
+source, a key from the developer, or a rebuilt app. A locked link also cannot be copied to another device.
+Format:  ajk://L2.<base64url( ephPublicKeyDER[91] + nonce[12] + AES-256-GCM(ciphertext+tag) )>
+  1. make an ephemeral P-256 (prime256v1) key pair
+  2. shared = ECDH(ephemeral private, device public key)            (32 bytes)
+  3. key    = HKDF-SHA256(ikm = shared, salt = none, info = "AJK-L2", 32 bytes)
+  4. AES-256-GCM, 12 byte random nonce, AAD = "AJK-L2", 128 bit tag, plaintext = the normal ajk:// link (&lock=1, &exp, &uuid ok)
+ephPublicKeyDER = the ephemeral PUBLIC key as X.509 SubjectPublicKeyInfo DER. A ready PHP function (ajk_lock) is in the example below.
+If the app is reinstalled it has a new key: the next update sends the new public key and your script locks for it.
+The text entry for an expired subscription stays readable.
+
+OLD STYLE ajk://L1. (key built into the app)
+Only for apps YOU build: Key = SHA-256( UTF-8 of ajkLockKey ), AAD = ajkLockAad (default AJK-L1), format
+ajk://L1.<base64url( nonce[12] + AES-256-GCM(ciphertext+tag) )>. Set ajkLockKey / ajkLockAad in keystore.properties or
+gradle.properties and rebuild. Sellers cannot use it (they cannot change your app): use L2.
+
+IMPORT LINK / QR FOR PANELS
+A web panel can open the app with  ajk://sub?url=<percent-encoded https subscription URL>&name=<title>
+(ajk://install-sub?url=... works the same)
+(button on a web page, or a QR code). The app asks for confirmation, then downloads and adds the subscription.
+
+SUBSCRIPTION CONTAINER AND ORDER
+In the All list every subscription is ONE container card named after the subscription (Profile-Title, e.g. METFONE; default "Subscription").
+The card shows the name, "SUB · N servers", the end date (Expires 12 Dec 2026 · in 41 days, red when expired), a refresh button
+(update this subscription now, it spins while downloading) and an arrow: tap the card to EXPAND or HIDE its servers (the choice is remembered).
+The servers sit indented right under their container. Long-press the container for Update / Rename / Delete. Servers of a subscription
+cannot be moved out, and other servers cannot be moved in. The container and its servers sit on one soft rounded background panel. Open its folder chip to see the same servers with the "SUB" badge.
+Newest on top: a newly imported subscription (container and folder chip) is listed first, and so are newly imported single servers.
+An automatic or manual update keeps the container and its servers at the place they already had.
+
+ADDING A SUBSCRIPTION
+Copy the URL, then Menu > Import from clipboard: it is added at once as its own folder.
+(Menu > Import subscription URL still asks before adding.)
+
+AUTOMATIC UPDATE
+Every subscription is downloaded again by itself every 1 hour (when the app is open): the old servers of that subscription
+are replaced by the new list. Long-press the subscription folder > Update subscription to update right now.
+Servers of a subscription folder cannot be moved out, and other servers cannot be moved into it.
+
+AJK LINK OPTIONS (every key of an ajk:// link)
+Format:  ajk://SECRET@ADDRESS:PORT?type=ws&security=none&path=%2Fajk&host=...#NAME
+SECRET and NAME are percent-encoded. Keys are case sensitive, unknown keys are ignored, a key written twice uses the first one.
+Every key is optional (defaults below). IPv6 address: ajk://SECRET@[2001:db8::1]:443?...
+
+key        values / meaning
+type       ws (default) | xhttp | grpc | httpupgrade | dns | dns2 | vdns | socks5 | v2ray
+           ("vaydns" is the same as "vdns"; v2ray is made by the app from vless:// / vmess://, see V2RAY)
+security   none (default) | tls
+path       URL path, default /ajk (a leading / is added). grpc: the service name. Not used by dns, dns2, vdns, socks5.
+host       Host header / :authority (default = ADDRESS; with tls and no host the sni is used).
+           dns: the delegated zone. dns2: the tag. vdns: the tunnel domain (see below).
+sni        TLS server name (security=tls). Default = host, else ADDRESS.
+insecure   1 / true = accept any TLS certificate (default 0).
+hostcdn    CDN host used for [hostcdn] / [hostdomainvpscdn] in the payload (empty = same as the Host).
+proxy      host:port of an HTTP proxy the connection is made through (port default 80, IPv6 as [::1]:80).
+           proxy=1 (also true / on / yes) = automatic: proxy = ADDRESS:80 and the automatic payload (see PAYLOAD).
+payload    payload template sent through the proxy, percent-encoded (see PAYLOAD). Only used together with proxy.
+resolver   dns: UDP resolver host:port (default = ADDRESS:PORT).
+           vdns: host:port, tls://host:853 (DoT, also dot://host) or https://host/dns-query (DoH); empty = ADDRESS:PORT.
+           dns2 ignores it (the server is dialled directly).
+dns_type   record type (aliases: dnsrecord, record, qtype). Default txt.
+           dns / dns2: txt (text, 16) | dnskey (key, 48) | null (raw, 10)
+           vdns: txt | null | cname | ns | mx | srv | a | aaaa | caa
+pubkey     vdns only, REQUIRED: server Noise public key, 64 hex characters.
+proto      v2ray only: vless | vmess
+net        v2ray only: tcp | ws | grpc | httpupgrade | xhttp (splithttp)
+lock       1 = locked profile: host / secret / settings hidden, no edit / copy / share. (&lock=1)
+exp        unix seconds, the app refuses to connect after it. (&exp=)
+notice     1 = text-only entry, never connects (expired message). (&notice=1)
+uuid       AJK-XXXX-XXXX-XXXX-XXXX: only that device can import the link (case does not matter). (&uuid=)
+#NAME      server name shown in the app (empty = "AJK").
+
+Default PORT when the link has none: 53 for dns / dns2 / vdns, 1080 for socks5, 443 when security=tls, else 80.
+The SECRET must not be empty (socks5 excepted).
+
+PER TRANSPORT
+ws            WebSocket. ADDRESS:PORT = server. security none or tls. Proxy + payload allowed (security=none only).
+xhttp         XHTTP (split HTTP). security none or tls. No proxy.
+grpc          gRPC. path = service name (path=%2F or empty = no service name). If path is missing the default /ajk is used as the
+              service name, so always write path for grpc. security none or tls. No proxy.
+httpupgrade   HTTP/1.1 Upgrade then raw stream. security none or tls. No proxy.
+dns           AJKDNS over DNS records. security MUST be none. host = delegated zone (e.g. t.example.com), REQUIRED.
+              ADDRESS:PORT = the resolver the app sends UDP to (or give resolver=). dns_type txt | dnskey | null.
+dns2          AJKDNS2, no owned domain / NS record. security MUST be none. ADDRESS:PORT = the server's own IP (dialled directly).
+              host = tag, 3-16 lowercase letters / digits, REQUIRED (from your server). dns_type txt | dnskey | null.
+vdns          VayDNS (KCP + Noise + smux over DNS). security MUST be none. host = tunnel domain (letters, digits, _ -, with a dot),
+              REQUIRED. pubkey = 64 hex, REQUIRED. resolver optional (UDP / tls:// / https://). dns_type txt (default) | null | cname |
+              ns | mx | srv | a | aaaa | caa.
+socks5        Plain SOCKS5 server. security MUST be none. ADDRESS:PORT = the proxy (default port 1080).
+              SECRET = user:password (the part before the first ':' is the user; empty secret = no login: ajk://@host:1080?type=socks5).
+              No path, host or proxy keys. User and password max 255 bytes each.
+v2ray         VLESS / VMESS. Do not write it by hand: put a normal vless:// or vmess:// link in the subscription (or import it);
+              the app turns it into type=v2ray&proto=vless|vmess&net=tcp|ws|grpc|httpupgrade|xhttp. SECRET = user UUID.
+              Supported: security none or tls; vless flow is ignored (plain VLESS); vmess alterId must be 0, no header obfuscation.
+
+PROXY AND PAYLOAD (HTTP-injector style)
+Only for type=ws with security=none. proxy=HOST:PORT is the HTTP proxy the app connects to; the payload is sent through it first.
+Example:  &proxy=cdn.example.com:80&payload=GET%20%2F%20HTTP%2F1.1%5Bcrlf%5DHost%3A%20%5Bhost%5D%5Bcrlf%5D%5Bcrlf%5D
+Short form:  &proxy=1  (proxy = ADDRESS:80, payload = the automatic one for ADDRESS). Hand-written proxy / payload are shared in full.
+Placeholders (not case sensitive):
+  [crlf] [cr] [lf]               line breaks (real new lines and \r\n typed as text also work)
+  [host]                         Host header of the profile (host, else ADDRESS)
+  [hostcdn] [hostdomainvpscdn]   the hostcdn value (empty = same as [host])
+  [path] [port] [protocol]       AJK path / server port / "HTTP/1.1"
+  [ua]                           a browser User-Agent value
+  [key]                          the Sec-WebSocket-Key of this connection
+  [split]                        send what is before it, pause a moment, then send the rest
+WebSocket: when the LAST request of the payload has an Upgrade header with "websocket", it IS the handshake (missing
+Sec-WebSocket-Key / Version are added, a bare "/" becomes the AJK path); the requests before it are front requests, their answers
+are thrown away. Otherwise all of the payload is front requests and the normal handshake follows on the same connection.
+
+EXAMPLES
+ws + tls     ajk://SECRET@host.example.com:443?type=ws&security=tls&path=%2Fajk&sni=host.example.com#WS%20TLS
+ws + proxy   ajk://SECRET@vpn.example.com:80?type=ws&security=none&path=%2Fajk&proxy=1#WS%20Proxy
+xhttp        ajk://SECRET@host.example.com:443?type=xhttp&security=tls&path=%2Fajk#XHTTP
+grpc         ajk://SECRET@host.example.com:443?type=grpc&security=tls&path=myservice#gRPC
+httpupgrade  ajk://SECRET@host.example.com:80?type=httpupgrade&security=none&path=%2Fup#HTTPUpgrade
+dns          ajk://SECRET@8.8.8.8:53?type=dns&security=none&host=t.example.com&dns_type=txt#DNS
+dns2         ajk://SECRET@203.0.113.10:53?type=dns2&security=none&host=4pfmxecr&dns_type=txt#DNS2
+vdns         ajk://SECRET@203.0.113.10:53?type=vdns&security=none&host=t.example.com&pubkey=<64 hex>&resolver=tls%3A%2F%2F1.1.1.1%3A853#VDNS
+socks5       ajk://user%3Apassword@proxy.example.com:1080?type=socks5&security=none#SOCKS5
+locked, one device, 30 days:  add  &lock=1&uuid=AJK-XXXX-XXXX-XXXX-XXXX&exp=<unix>  (or encrypt it, see ajk://L2.)
+
+PHP EXAMPLE (sub.php)
+<?php
+// sub.php - your own subscription script for AJK VPN (no panel needed).
+// Put it on any PHP host. In the app:  https://yourdomain.com/sub.php?token=USER1&hwid={hwid}
+declare(strict_types=1);
+header('Content-Type: text/plain; charset=utf-8');
+
+$TITLE = 'Subscription';                     // container (folder) name in the app (Profile-Title). Every server of this
+                                             // subscription is shown inside it with a "Subscription" badge. Keep it, or use your brand.
+$DATA  = __DIR__ . '/sub_data';              // writable folder for device lists (block it from the web)
+$URLKEY   = 'change-this-long-random-secret';   // secret for ?e= URLs (never put it in the app or a web page)
+$ENC_ONLY = false;                           // true = refuse the plain ?token= URL, only ?e= works
+
+// token => expiry (unix seconds, 0 = none), max devices, lock (true = encrypt links to the device, ajk://L2.…), links (plain ajk://)
+$USERS = [
+    'USER1' => [
+        'exp'         => 1798761600,
+        'max_devices' => 2,
+        'lock'        => true,
+        'links'       => [
+            'ajk://SECRET@host1.example.com:443?type=ws&security=tls&path=%2Fajk#Server%201',
+            'ajk://SECRET@host2.example.com:443?type=ws&security=tls&path=%2Fajk#Server%202',
+        ],
+    ],
+];
+
+function out(int $code, string $msg): void { http_response_code($code); echo $msg; exit; }
+function b64u(string $b): string { return rtrim(strtr(base64_encode($b), '+/', '-_'), '='); }
+function b64u_d(string $s): string { return (string)base64_decode(strtr($s, '-_', '+/')); }
+
+// Encrypted subscription URL: ?e=<b64url( nonce[12] | AES-256-GCM ciphertext | tag[16] )>, key = SHA-256($URLKEY), AAD "AJK-URL".
+function url_seal(array $d, string $secret): string {
+    $nonce = random_bytes(12);
+    $tag   = '';
+    $ct    = openssl_encrypt(json_encode($d), 'aes-256-gcm', hash('sha256', $secret, true), OPENSSL_RAW_DATA, $nonce, $tag, 'AJK-URL', 16);
+    return b64u($nonce . $ct . $tag);
+}
+function url_open(string $e, string $secret): ?array {
+    $raw = b64u_d($e);
+    if (strlen($raw) < 12 + 16 + 2) return null;
+    $pt = openssl_decrypt(substr($raw, 12, -16), 'aes-256-gcm', hash('sha256', $secret, true), OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, -16), 'AJK-URL');
+    $d  = $pt === false ? null : json_decode($pt, true);
+    return is_array($d) ? $d : null;
+}
+
+// Lock one link to a device: ajk://L2.<b64url( ephemeral pubkey DER[91] | nonce[12] | AES-256-GCM ciphertext+tag )>
+// ECDH(P-256) with the device public key from the app (x-pubkey) -> HKDF-SHA256(info "AJK-L2") -> AES-256-GCM (AAD "AJK-L2").
+// Only that install can read it. No key from the app and no app rebuild needed.
+function ajk_lock(string $link, string $pubB64u): ?string {
+    $der = b64u_d($pubB64u);
+    if (strlen($der) !== 91) return null;
+    $dev = openssl_pkey_get_public("-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n");
+    $eph = openssl_pkey_new(['curve_name' => 'prime256v1', 'private_key_type' => OPENSSL_KEYTYPE_EC]);
+    if (!$dev || !$eph) return null;
+    $shared = openssl_pkey_derive($dev, $eph, 32);
+    if ($shared === false) return null;
+    $key    = hash_hkdf('sha256', $shared, 32, 'AJK-L2', '');
+    $d      = openssl_pkey_get_details($eph);
+    $ephDer = base64_decode(preg_replace('/-----[A-Z ]+-----|\s/', '', $d['key']));
+    $nonce  = random_bytes(12);
+    $tag    = '';
+    $ct     = openssl_encrypt($link, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag, 'AJK-L2', 16);
+    if ($ct === false) return null;
+    return 'ajk://L2.' . b64u($ephDer . $nonce . $ct . $tag);
+}
+
+// ?e=<encrypted> (see url_seal) or the plain ?token=USER1
+$token = '';
+if (isset($_GET['e'])) {
+    $d = url_open((string)$_GET['e'], $URLKEY);
+    if ($d === null || (!empty($d['x']) && time() >= (int)$d['x'])) out(404, 'Invalid subscription');
+    $token = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($d['t'] ?? ''));
+} elseif (!$ENC_ONLY) {
+    $token = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_GET['token'] ?? ''));
+}
+$user  = $USERS[$token] ?? null;
+if ($user === null) out(404, 'Invalid subscription');
+
+// the app sends its device ID in the x-hwid header (and in {hwid} of the URL)
+$hwid = (string)($_SERVER['HTTP_X_HWID'] ?? ($_GET['hwid'] ?? ''));
+if (!preg_match('/^AJK-[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$/', $hwid)) out(403, 'Device not allowed');
+
+// device limit: remember every hwid per token, refuse a new one over the limit
+if (!is_dir($DATA)) @mkdir($DATA, 0750, true);
+$fh = fopen("$DATA/$token.json", 'c+');
+if (!$fh) out(500, 'Server error');
+flock($fh, LOCK_EX);
+$devices = json_decode((string)stream_get_contents($fh), true);
+if (!is_array($devices)) $devices = [];
+if (!in_array($hwid, $devices, true)) {
+    if (count($devices) >= (int)$user['max_devices']) {
+        flock($fh, LOCK_UN); fclose($fh);
+        out(403, 'Device limit reached');       // the app shows this text
+    }
+    $devices[] = $hwid;
+    ftruncate($fh, 0); rewind($fh); fwrite($fh, json_encode($devices));
+}
+flock($fh, LOCK_UN); fclose($fh);
+
+$exp = (int)$user['exp'];
+header('Profile-Title: base64:' . base64_encode($TITLE));
+if ($exp > 0) header("Subscription-Userinfo: expire=$exp");
+
+if ($exp > 0 && time() >= $exp) {
+    // expired: ONE text-only link (notice=1); the app shows it in red and updates again later
+    $name = rawurlencode('Subscription expired · ' . date('j M Y', $exp));
+    echo "ajk://expired@expired.invalid:80?type=ws&security=none&path=%2Fajk&lock=1&notice=1&exp=$exp#$name";
+    exit;
+}
+
+$links = $user['links'];
+if (!empty($user['lock'])) {
+    // the app sends its device public key in the x-pubkey header (and in {pubkey} of the URL)
+    $pub = (string)($_SERVER['HTTP_X_PUBKEY'] ?? ($_GET['pubkey'] ?? ''));
+    if ($pub === '') out(403, 'Update the app');
+    $locked = [];
+    foreach ($links as $l) {
+        $x = ajk_lock($l, $pub);
+        if ($x === null) out(500, 'Cannot lock links');
+        $locked[] = $x;
+    }
+    $links = $locked;
+}
+echo implode("\n", $links);

@@ -1,0 +1,52 @@
+import 'package:flutter/material.dart';
+
+/// One colour theme (same fields as Theme.kt: bg, card, card2, tx, mut, a, b).
+class Palette {
+  final String id, name;
+  final Color bg, card, card2, tx, mut, a, b;
+  final bool dark;
+  const Palette(this.id, this.name, this.bg, this.card, this.card2, this.tx, this.mut, this.a, this.b, this.dark);
+
+  static Palette lerp(Palette x, Palette y, double t) => Palette(
+        y.id, y.name, Color.lerp(x.bg, y.bg, t)!, Color.lerp(x.card, y.card, t)!, Color.lerp(x.card2, y.card2, t)!,
+        Color.lerp(x.tx, y.tx, t)!, Color.lerp(x.mut, y.mut, t)!, Color.lerp(x.a, y.a, t)!, Color.lerp(x.b, y.b, t)!, y.dark);
+
+  LinearGradient get grad => LinearGradient(colors: [a, b], begin: Alignment.topLeft, end: Alignment.bottomRight);
+  static const ok = Color(0xFF2EE6A6), ok2 = Color(0xFF19C98F), bad = Color(0xFFFF5D7A), warn = Color(0xFFFFC857);
+}
+
+Color _c(String h) => Color(int.parse('FF${h.substring(1)}', radix: 16));
+Palette _p(String id, String n, String bg, String card, String card2, String tx, String mut, String a, String b, bool dark) =>
+    Palette(id, n, _c(bg), _c(card), _c(card2), _c(tx), _c(mut), _c(a), _c(b), dark);
+
+final List<Palette> themes = [
+  _p('midnight', 'Midnight', '#0b0f1a', '#141a2b', '#1a2238', '#eef1fb', '#8791b1', '#7c5cff', '#22d3ee', true),
+  _p('ocean', 'Ocean', '#08141f', '#0f2233', '#15304a', '#e9f5ff', '#7fa3bd', '#0ea5e9', '#2dd4bf', true),
+  _p('sunset', 'Sunset', '#1a0f14', '#261820', '#33202b', '#fff1ec', '#b98d94', '#ff6b6b', '#ffb347', true),
+  _p('forest', 'Forest', '#0a1410', '#11211a', '#183027', '#ecfaf2', '#82a894', '#22c55e', '#84cc16', true),
+  _p('rose', 'Rose', '#190d17', '#251425', '#331c33', '#ffeef8', '#b48aa8', '#ec4899', '#fb7185', true),
+  _p('aurora', 'Aurora', '#0a1020', '#121a33', '#1a2447', '#eef2ff', '#8b98c9', '#10b981', '#6366f1', true),
+  _p('lavender', 'Lavender', '#14111f', '#1e1930', '#292242', '#f3efff', '#9d92c4', '#a78bfa', '#e879f9', true),
+  _p('amoled', 'AMOLED', '#000000', '#0e0e10', '#17171a', '#ffffff', '#8a8a93', '#8b5cf6', '#06b6d4', true),
+  _p('slate', 'Slate', '#0f1115', '#181b21', '#21252d', '#eceff4', '#8c94a3', '#5b6b85', '#7b93b8', true),
+  _p('light', 'Light', '#f2f4fb', '#ffffff', '#eef1fb', '#141a2b', '#6b7597', '#7c5cff', '#22d3ee', false),
+  _p('cloud', 'Cloud', '#eef6ff', '#ffffff', '#e3effd', '#0f2a43', '#607b96', '#2563eb', '#06b6d4', false),
+  _p('peach', 'Peach', '#fff4ee', '#ffffff', '#ffe9de', '#3b1f14', '#94705f', '#ff7a45', '#ff4d8d', false),
+  _p('mint', 'Mint', '#eefaf4', '#ffffff', '#def5e9', '#12332a', '#5f8a78', '#10b981', '#06b6d4', false),
+];
+
+const defaultThemeId = 'light';
+Palette themeById(String? id) => themes.firstWhere((t) => t.id == id, orElse: () => themes.firstWhere((t) => t.id == defaultThemeId));
+
+/// Provides the (animated) palette to the tree.
+class PaletteScope extends InheritedWidget {
+  final Palette p;
+  const PaletteScope({super.key, required this.p, required super.child});
+  static Palette of(BuildContext c) => c.dependOnInheritedWidgetOfExactType<PaletteScope>()!.p;
+  @override
+  bool updateShouldNotify(PaletteScope old) => old.p != p;
+}
+
+extension PaletteCtx on BuildContext {
+  Palette get pal => PaletteScope.of(this);
+}

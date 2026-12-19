@@ -1,0 +1,6 @@
+.dart_tool/
+build/
+.flutter-plugins*
+ios/Pods/
+ios/.symlinks/
+ios/Flutter/ephemeral/

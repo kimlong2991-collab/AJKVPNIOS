@@ -1,0 +1,179 @@
+name: iOS build (unsigned IPA)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Also publish the IPA as a GitHub Release"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # needed only for the optional Release step
+
+jobs:
+  ios:
+    name: AJKVPN - iOS IPA (for 3uTools / AltStore / Sideloadly)
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Set up Go (VPN core)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: gocore/go.mod
+
+      - name: Test Go core
+        working-directory: gocore
+        run: |
+          set -e
+          go mod tidy
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Flutter iOS project
+        run: |
+          set -e
+          if [ ! -f ios/Runner.xcodeproj/project.pbxproj ]; then
+            flutter create --platforms=ios --org com.ajkvpn --project-name ajkvpn .
+          fi
+          test -f ios/Runner.xcodeproj/project.pbxproj
+
+      - name: Install native iOS implementation (Packet Tunnel + bridges)
+        run: |
+          set -e
+          test -f gocore/go.mod
+          test -d ios_overlay/PacketTunnel
+          test -f ios_overlay/tools/setup_ios.rb
+          test -f ios_overlay/tools/patch_info_plist.sh
+          cp -R ios_overlay/. ios/
+
+      - name: Install Xcode project tools
+        run: |
+          set -e
+          gem install xcodeproj --no-document
+          ruby -e 'require "xcodeproj"; puts "Xcodeproj ready"'
+
+      - name: Build Go core (Ajkcore.xcframework, gomobile)
+        working-directory: ios
+        run: |
+          set -e
+          sh tools/build_gocore.sh
+          test -d Frameworks/Ajkcore.xcframework
+
+      - name: Build hev-socks5-tunnel (HevSocks5Tunnel.xcframework)
+        working-directory: ios
+        run: |
+          set -e
+          sh tools/build_hev_ios.sh
+          test -d Frameworks/HevSocks5Tunnel.xcframework
+
+      - name: Flutter dependencies
+        run: |
+          set -e
+          flutter pub get
+          flutter precache --ios
+
+      - name: Configure Packet Tunnel extension
+        working-directory: ios
+        run: |
+          set -e
+          ruby tools/setup_ios.rb            # adds PacketTunnel, links the Go core (safe to run again)
+          ruby tools/link_hev.rb             # hev-socks5-tunnel into PacketTunnel
+          sh tools/patch_info_plist.sh
+
+      - name: Configure deployment targets and bundle IDs
+        working-directory: ios
+        run: |
+          set -e
+          ruby - <<'RUBY'
+          require 'xcodeproj'
+          project = Xcodeproj::Project.open('Runner.xcodeproj')
+          expected = {
+            'Runner'       => 'com.ajkvpn.ajkvpn',
+            'PacketTunnel' => 'com.ajkvpn.ajkvpn.PacketTunnel'
+          }
+          expected.each do |name, bundle_id|
+            target = project.targets.find { |t| t.name == name }
+            abort "ERROR: #{name} target not found" unless target
+            target.build_configurations.each do |c|
+              c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
+              c.build_settings['PRODUCT_BUNDLE_IDENTIFIER']  = bundle_id
+              c.build_settings['CODE_SIGNING_ALLOWED']       = 'NO'
+              c.build_settings['CODE_SIGNING_REQUIRED']      = 'NO'
+              c.build_settings['CODE_SIGN_IDENTITY']         = ''
+            end
+            puts "#{name}: #{bundle_id}"
+          end
+          project.save
+          RUBY
+          rm -f Podfile Podfile.lock
+
+      - name: Build unsigned iOS app
+        run: |
+          set -e
+          flutter pub get
+          flutter build ios --release --no-codesign
+          test -d build/ios/iphoneos/Runner.app
+
+      - name: Verify Packet Tunnel extension
+        run: |
+          set -e
+          APP="build/ios/iphoneos/Runner.app"
+          EXT="$APP/PlugIns/PacketTunnel.appex"
+          test -d "$EXT"
+          # the Go core is linked statically into both binaries
+          if grep -aq "AJKVPNIOS/gocore" "$EXT/PacketTunnel"; then echo "Go core linked into PacketTunnel"; else echo "::warning::Go core not found in PacketTunnel binary"; fi
+          if grep -aq "socks5 tunnel" "$EXT/PacketTunnel"; then echo "hev-socks5-tunnel linked into PacketTunnel"; else echo "::error::hev-socks5-tunnel not in PacketTunnel"; exit 1; fi
+          echo "Main app:      $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          echo "VPN extension: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$EXT/Info.plist")"
+
+      - name: Package IPA
+        run: |
+          set -e
+          APP="build/ios/iphoneos/Runner.app"
+          IPA_DIR="build/ios/ipa"
+          rm -rf "$IPA_DIR"
+          mkdir -p "$IPA_DIR/Payload"
+          cp -R "$APP" "$IPA_DIR/Payload/"
+          cd "$IPA_DIR"
+          zip -qry AJKVPN-unsigned.ipa Payload
+          test -s AJKVPN-unsigned.ipa
+          ls -lh AJKVPN-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AJKVPN-unsigned-ipa
+          path: build/ios/ipa/AJKVPN-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-${{ github.run_number }}
+          name: AJKVPN iOS build ${{ github.run_number }}
+          files: build/ios/ipa/AJKVPN-unsigned.ipa
