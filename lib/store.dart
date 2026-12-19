@@ -79,7 +79,20 @@ class AppStore extends ChangeNotifier {
   String dns1 = '8.8.8.8', dns2 = '8.8.4.4';                     // first install: Google DNS
   bool dnsOn = true, bypassLan = true, dnsCache = true;
   /// Tunnel settings like V2Box Pro: everything on the phone through the VPN, local networks and Apple push (APNs) too.
-  bool includeAll = true, includeLocal = true, includeApns = true;
+  /// Include All Networks / Local Networks: OFF by default. With them on, iOS also carries the Personal Hotspot guests'
+  /// traffic in this tunnel, and a guest (iPad, PC) that runs its own VPN gets no internet and cannot connect.
+  bool includeAll = false, includeLocal = false, includeApns = true;
+
+  /// iOS version as major * 100 + minor (16.4 -> 1604); 0 when unknown (not iOS).
+  static final int iosVersion = () {
+    if (!Platform.isIOS) return 0;
+    final m = RegExp(r'(\d+)\.(\d+)').firstMatch(Platform.operatingSystemVersion);
+    return m == null ? 0 : int.parse(m.group(1)!) * 100 + int.parse(m.group(2)!);
+  }();
+  /// Include All Networks needs iOS 16.4 (it also keeps calls / SMS / MMS outside the VPN there); older iOS: off, locked.
+  static bool get canIncludeAll => iosVersion == 0 || iosVersion >= 1604;
+  /// Include Local Networks (excludeLocalNetworks) needs iOS 14.2; older iOS: off, locked.
+  static bool get canIncludeLocal => iosVersion == 0 || iosVersion >= 1402;
   int congestion = ccBbr3;                                        // first install: BBR v3
   /// AJK-MUX (XTCP / XUDP): app connections share a few warm tunnels (old servers are detected and used the old way).
   bool mux = true;
@@ -145,8 +158,20 @@ class AppStore extends ChangeNotifier {
     final cc = _p.getInt('congestion') ?? ccBbr3;                   // never set (first install): BBR v3
     congestion = cc >= 0 && cc <= 4 ? cc : ccBbr3;
     dnsCache = _p.getBool('dns_cache') ?? true;
-    includeAll = _p.getBool('include_all') ?? true;
-    includeLocal = _p.getBool('include_local') ?? true;
+    includeAll = _p.getBool('include_all') ?? false;
+    includeLocal = _p.getBool('include_local') ?? false;
+    // Update from an older version (1.4.17 and before had both ON): turned OFF once, so hotspot guests can run their own
+    // VPN. Afterwards the user's own choice in Settings is kept.
+    // an iOS that does not support them: always off (the switches are locked in Settings)
+    if (!canIncludeAll) includeAll = false;
+    if (!canIncludeLocal) includeLocal = false;
+    if (_p.getBool('tunnel_opts_v2') != true) {
+      includeAll = false;
+      includeLocal = false;
+      _p.setBool('include_all', false);
+      _p.setBool('include_local', false);
+      _p.setBool('tunnel_opts_v2', true);
+    }
     includeApns = _p.getBool('include_apns') ?? true;
     mux = _p.getBool('mux') ?? true;
     final mn = _p.getInt('mux_sessions') ?? 4;
@@ -435,7 +460,7 @@ class AppStore extends ChangeNotifier {
     final cfg = jsonEncode({'profile': p.toNative(), 'dns': dnsServers(), 'bypassLan': false, 'congestion': congestion,
       'dnsCache': dnsCache, 'deviceId': deviceUuid, 'deviceName': deviceName,
       'mux': false, 'muxSessions': muxSessions, 'quic': false,
-      'includeAll': includeAll, 'includeLocal': includeLocal, 'includeApns': includeApns, 'chatDirect': false, 'includeCellular': false,
+      'includeAll': includeAll && canIncludeAll, 'includeLocal': includeLocal && canIncludeLocal, 'includeApns': includeApns, 'chatDirect': false, 'includeCellular': false,
       'warp': warp});
     _connTimer?.cancel();
     _connTimer = Timer(const Duration(seconds: 25), () {

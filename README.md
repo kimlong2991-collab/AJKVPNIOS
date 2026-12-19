@@ -11,6 +11,14 @@ hourly subscription auto-update.
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
 
+## 1.4.18 - hotspot: Include All / Local Networks off
+- Include All Networks and Include Local Networks are now OFF by default, and an update from an older version turns them
+  OFF once (lib/store.dart, `tunnel_opts_v2`). With them on, iOS carries the Personal Hotspot guests' traffic in this
+  tunnel: an iPad / PC on the iPhone's hotspot showed "no internet" and its own VPN could not connect. Users can still turn
+  them on again in Settings (then hotspot guests cannot run their own VPN).
+- Older iOS: Include All Networks needs iOS 16.4, Include Local Networks iOS 14.2. Below that the switch is always OFF,
+  greyed out with "Needs iOS 16.4 / 14.2 or newer", and is never sent ON to the tunnel (AppStore.canIncludeAll / canIncludeLocal).
+
 ## 1.4.17 - Cloudflare WARP, DNS / DNS2 / VDNS stay fast on long connections
 - Settings > "Cloudflare WARP" (off at first, like the Android app): phone -> your server -> Cloudflare WARP, websites see a
   Cloudflare IP. The device's packets go into WireGuard in the Go core (gocore/warp.go) through packetFlow (no hev);

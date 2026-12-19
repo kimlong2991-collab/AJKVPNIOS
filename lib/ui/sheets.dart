@@ -229,8 +229,12 @@ class _SettingsState extends State<SettingsSheet> {
       Padding(padding: const EdgeInsets.only(top: 6, left: 4), child: Text(L.t('BBR v2 / v3 need a server kernel that has them; otherwise the server uses BBR.'), style: TextStyle(color: p.mut, fontSize: 11))),
       ToggleRow('DNS cache', 'Instant repeat lookups, lower ping', cache, (v) => setState(() => cache = v)),
       // Tunnel settings like V2Box Pro (used from the next connect)
-      ToggleRow('Include All Networks', all ? 'All traffic goes through the VPN' : 'Off · some system traffic skips the VPN', all, (v) => setState(() => all = v)),
-      ToggleRow('Include Local Networks', local ? 'Wi-Fi devices go through the VPN too' : 'Off · printers, TVs, AirPlay stay reachable', local, (v) => setState(() => local = v)),
+      ToggleRow('Include All Networks',
+          !AppStore.canIncludeAll ? 'Needs iOS 16.4 or newer' : all ? 'All traffic goes through the VPN' : 'Off · some system traffic skips the VPN',
+          all && AppStore.canIncludeAll, (v) => setState(() => all = v), enabled: AppStore.canIncludeAll),
+      ToggleRow('Include Local Networks',
+          !AppStore.canIncludeLocal ? 'Needs iOS 14.2 or newer' : local ? 'Wi-Fi devices go through the VPN too' : 'Off · printers, TVs, AirPlay stay reachable',
+          local && AppStore.canIncludeLocal, (v) => setState(() => local = v), enabled: AppStore.canIncludeLocal),
       ToggleRow('Include APNs', apns ? 'App notifications come through the VPN' : 'Off · notifications use your own network', apns, (v) => setState(() => apns = v)),
       // phone -> your server -> Cloudflare WARP (used from the next connect)
       ToggleRow('Cloudflare WARP', warp ? "On · websites see a Cloudflare IP, higher ping. Cloudflare's terms apply" : "Off · websites see your server's IP", warp, (v) => setState(() => warp = v)),
@@ -244,7 +248,7 @@ class _SettingsState extends State<SettingsSheet> {
         Expanded(child: GradButton('Cancel', () => Navigator.pop(c), ghost: true)), const SizedBox(width: 10),
         Expanded(child: GradButton('Save', () {
           final s = widget.st;
-          s.dnsOn = dnsOn; s.dns1 = d1.text.trim(); s.dns2 = d2.text.trim(); s.dnsCache = cache; s.includeAll = all; s.includeLocal = local; s.includeApns = apns; s.congestion = cc; s.warp = warp;
+          s.dnsOn = dnsOn; s.dns1 = d1.text.trim(); s.dns2 = d2.text.trim(); s.dnsCache = cache; s.includeAll = all && AppStore.canIncludeAll; s.includeLocal = local && AppStore.canIncludeLocal; s.includeApns = apns; s.congestion = cc; s.warp = warp;
           s.mux = false; s.quic = false;
           s.changed(); Navigator.pop(c); widget.onSaved();
         })),

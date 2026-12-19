@@ -8,6 +8,8 @@ const Map<String, String> kmStrings = {
   'Wi-Fi devices go through the VPN too': 'ឧបករណ៍លើ Wi-Fi ក៏ឆ្លងកាត់ VPN ដែរ',
   'Off · printers, TVs, AirPlay stay reachable': 'បិទ · Printer, TV, AirPlay នៅប្រើបាន',
   'Include APNs': 'រួមបញ្ចូល Notification (APNs)',
+  'Needs iOS 16.4 or newer': 'ត្រូវការ iOS 16.4 ឬថ្មីជាងនេះ',
+  'Needs iOS 14.2 or newer': 'ត្រូវការ iOS 14.2 ឬថ្មីជាងនេះ',
   'Cloudflare WARP': 'Cloudflare WARP',
   "Off · websites see your server's IP": 'បិទ · គេហទំព័រឃើញ IP របស់ Server',
   "On · websites see a Cloudflare IP, higher ping. Cloudflare's terms apply": 'បើក · គេហទំព័រឃើញ IP របស់ Cloudflare, Ping ខ្ពស់ជាង។ តាមលក្ខខណ្ឌ Cloudflare',

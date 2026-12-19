@@ -133,17 +133,21 @@ class RowCard extends StatelessWidget {
 
 class ToggleRow extends StatelessWidget {
   final String title, sub; final bool value; final ValueChanged<bool> onChanged;
-  const ToggleRow(this.title, this.sub, this.value, this.onChanged, {super.key});
+  /// false: shown greyed out and cannot be switched (e.g. not supported on this iOS version)
+  final bool enabled;
+  const ToggleRow(this.title, this.sub, this.value, this.onChanged, {super.key, this.enabled = true});
   @override
   Widget build(BuildContext c) {
     final p = c.pal;
-    return RowCard(child: Row(children: [
+    final row = RowCard(child: Row(children: [
       Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text(L.t(title), style: TextStyle(color: p.tx, fontSize: 15, fontWeight: FontWeight.bold)),
         if (sub.isNotEmpty) Text(L.t(sub), style: TextStyle(color: p.mut, fontSize: 12)),
       ])),
       AjkSwitch(value: value, onChanged: onChanged),
     ]));
+    if (enabled) return row;
+    return IgnorePointer(child: Opacity(opacity: 0.45, child: row));
   }
 }
 
