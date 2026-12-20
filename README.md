@@ -11,6 +11,17 @@ hourly subscription auto-update.
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
 
+## 1.4.19 - Share VPN over Hotspot (works with Include All Networks)
+- iOS gives a VPN app no control over Personal Hotspot traffic, so guests (iPad, PC, phone) on the hotspot of a
+  connected iPhone get no internet with Include All Networks on. New Settings switch "Share VPN over Hotspot": the tunnel
+  extension runs a proxy on port 1082 (`gocore/share.go`): HTTP proxy (CONNECT + plain HTTP), SOCKS5 (TCP, no login)
+  and `/proxy.pac`, only for private / local addresses, through the same VPN server (also with WARP on). The guest sets
+  Wi-Fi > Configure Proxy > Automatic `http://172.20.10.1:1082/proxy.pac` (or Manual 172.20.10.1 : 1082).
+- While sharing, local network traffic always stays outside the tunnel (excludeLocalNetworks, Include Local Networks
+  greyed out), and on iOS 17.4+ excludeDeviceCommunication is set, so the guests can reach the iPhone with Include All on.
+- NSLocalNetworkUsageDescription added (app + extension). Proxy tested in `gocore/share_test.go`. UDP (games) is not
+  shared: SOCKS5 UDP ASSOCIATE is refused.
+
 ## 1.4.18 - hotspot: Include All / Local Networks off
 - Include All Networks and Include Local Networks are now OFF by default, and an update from an older version turns them
   OFF once (lib/store.dart, `tunnel_opts_v2`). With them on, iOS carries the Personal Hotspot guests' traffic in this

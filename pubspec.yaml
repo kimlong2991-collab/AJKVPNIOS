@@ -1,7 +1,7 @@
 name: ajkvpn
 description: AJKVPN for iOS (Flutter UI + Go VPN core in a packet tunnel). Transports WS, XHTTP, AJKDNS, AJKDNS2, SOCKS5.
 publish_to: 'none'
-version: 1.4.18+24
+version: 1.4.19+25
 
 environment:
   sdk: '>=3.3.0 <4.0.0'

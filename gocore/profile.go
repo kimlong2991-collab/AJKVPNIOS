@@ -205,6 +205,7 @@ type tunnelConfig struct {
 	MuxSessions     int      `json:"muxSessions"`
 	Quic            bool     `json:"quic"`
 	Warp            bool     `json:"warp"` // Cloudflare WARP: phone -> server -> WARP (warp.go)
+	HotspotShare    bool     `json:"hotspotShare"` // proxy on port 1082 for Personal Hotspot guests (share.go)
 }
 
 // decodeConfig: missing keys (older app config) fall back to the defaults.

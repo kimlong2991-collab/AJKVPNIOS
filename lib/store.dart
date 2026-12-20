@@ -81,7 +81,7 @@ class AppStore extends ChangeNotifier {
   /// Tunnel settings like V2Box Pro: everything on the phone through the VPN, local networks and Apple push (APNs) too.
   /// Include All Networks / Local Networks: OFF by default. With them on, iOS also carries the Personal Hotspot guests'
   /// traffic in this tunnel, and a guest (iPad, PC) that runs its own VPN gets no internet and cannot connect.
-  bool includeAll = false, includeLocal = false, includeApns = true;
+  bool includeAll = false, includeLocal = false, includeApns = true, hotspotShare = false;
 
   /// iOS version as major * 100 + minor (16.4 -> 1604); 0 when unknown (not iOS).
   static final int iosVersion = () {
@@ -173,6 +173,7 @@ class AppStore extends ChangeNotifier {
       _p.setBool('tunnel_opts_v2', true);
     }
     includeApns = _p.getBool('include_apns') ?? true;
+    hotspotShare = _p.getBool('hotspot_share') ?? false;
     mux = _p.getBool('mux') ?? true;
     final mn = _p.getInt('mux_sessions') ?? 4;
     muxSessions = (mn == 2 || mn == 4 || mn == 8) ? mn : 4;
@@ -213,7 +214,7 @@ class AppStore extends ChangeNotifier {
     if (currentGroup == null) { _p.remove('cur_group'); } else { _p.setString('cur_group', currentGroup!); }
     if (selectedId == null) { _p.remove('selected'); } else { _p.setString('selected', selectedId!); }
     _p.setString('dns1', dns1); _p.setString('dns2', dns2); _p.setBool('bypass_lan', bypassLan); _p.setInt('congestion', congestion);
-    _p.setBool('dns_cache', dnsCache); _p.setBool('include_all', includeAll); _p.setBool('include_local', includeLocal); _p.setBool('include_apns', includeApns); _p.setBool('dns_on', dnsOn); _p.setString('theme', themeId); _p.setString('lang', lang);
+    _p.setBool('dns_cache', dnsCache); _p.setBool('include_all', includeAll); _p.setBool('include_local', includeLocal); _p.setBool('include_apns', includeApns); _p.setBool('hotspot_share', hotspotShare); _p.setBool('dns_on', dnsOn); _p.setString('theme', themeId); _p.setString('lang', lang);
     _p.setBool('mux', mux); _p.setInt('mux_sessions', muxSessions); _p.setBool('quic', quic); _p.setBool('warp', warp);
   }
 
@@ -460,7 +461,7 @@ class AppStore extends ChangeNotifier {
     final cfg = jsonEncode({'profile': p.toNative(), 'dns': dnsServers(), 'bypassLan': false, 'congestion': congestion,
       'dnsCache': dnsCache, 'deviceId': deviceUuid, 'deviceName': deviceName,
       'mux': false, 'muxSessions': muxSessions, 'quic': false,
-      'includeAll': includeAll && canIncludeAll, 'includeLocal': includeLocal && canIncludeLocal, 'includeApns': includeApns, 'chatDirect': false, 'includeCellular': false,
+      'includeAll': includeAll && canIncludeAll, 'includeLocal': includeLocal && canIncludeLocal && !hotspotShare, 'hotspotShare': hotspotShare, 'includeApns': includeApns, 'chatDirect': false, 'includeCellular': false,
       'warp': warp});
     _connTimer?.cancel();
     _connTimer = Timer(const Duration(seconds: 25), () {

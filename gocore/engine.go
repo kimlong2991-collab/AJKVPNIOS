@@ -40,6 +40,7 @@ type Engine struct {
 	pinned  []uint32 // the VPN server's IPv4 addresses: always direct (see directSet.pinned)
 	warp    *warpPlane // Cloudflare WARP on: the device's packets go into WireGuard instead of the network stack
 	warpV4  string
+	share   *shareServer // "Share VPN over Hotspot": HTTP / SOCKS5 proxy for other devices (share.go)
 	outMu   sync.Mutex
 	outBuf  []byte
 	outWake chan struct{}
@@ -317,6 +318,7 @@ func (e *Engine) Start() {
 		e.running = true
 		go e.flusher()
 		e.client.enablePool(true)
+		e.startShareLocked()
 		return
 	}
 	st := newNetStack(e.emit, e.client)
@@ -336,6 +338,7 @@ func (e *Engine) Start() {
 	}
 	st.setDNSServers(dns)
 	st.warmDNS(dns)
+	e.startShareLocked()
 }
 
 // InputPacket hands one IPv4 packet from the device (packetFlow.readPackets) to the stack.
@@ -514,9 +517,12 @@ func (e *Engine) Stop() {
 	e.mu.Lock()
 	was := e.running
 	e.running = false
-	c, st, w := e.client, e.stack, e.warp
-	e.client, e.stack, e.warp = nil, nil, nil
+	c, st, w, sh := e.client, e.stack, e.warp, e.share
+	e.client, e.stack, e.warp, e.share = nil, nil, nil, nil
 	e.mu.Unlock()
+	if sh != nil {
+		sh.stop()
+	}
 	if was {
 		close(e.stopOut)
 	}
