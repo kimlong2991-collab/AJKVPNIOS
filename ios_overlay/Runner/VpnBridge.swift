@@ -208,22 +208,16 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
         let all = o["includeAll"] as? Bool ?? false
         let local = o["includeLocal"] as? Bool ?? false
         let apns = o["includeApns"] as? Bool ?? false
-        // Share VPN over Hotspot: guests reach the proxy on this iPhone, so hotspot / Wi-Fi traffic must stay outside the
-        // tunnel (Include Local Networks is ignored then) - also with Include All Networks on.
-        let share = o["hotspotShare"] as? Bool ?? false
-        let localIn = local && !share
         if #available(iOS 16.4, *) {
             proto.includeAllNetworks = all
-            proto.excludeLocalNetworks = !localIn
+            proto.excludeLocalNetworks = !local
             proto.excludeAPNs = !apns
             proto.excludeCellularServices = true
-            // devices connected over Wi-Fi / USB (hotspot guests, a Mac, CarPlay) talk to the iPhone outside the tunnel
-            if #available(iOS 17.4, *) { proto.excludeDeviceCommunication = true }
         } else if #available(iOS 14.2, *) {
             // these versions cannot keep cellular services out, so Include All Networks broke calls / MMS there: the
             // tunnel's default route carries the apps and Apple push anyway
             proto.includeAllNetworks = false
-            proto.excludeLocalNetworks = !localIn
+            proto.excludeLocalNetworks = !local
         }
         // iOS 13 - 14.1: neither option exists; the tunnel's own routes apply.
         if #available(iOS 14.0, *) { proto.enforceRoutes = false }

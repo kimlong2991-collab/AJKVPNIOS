@@ -11,24 +11,9 @@ hourly subscription auto-update.
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
 
-## 1.4.20 - hotspot sharing with UDP (games, video calls)
-- The share proxy on port 1082 now does SOCKS5 UDP ASSOCIATE (relay on the address the guest reached, e.g.
-  172.20.10.1; one tunnel UDP flow per destination, games on the game pool; idle 2 min; 256 flows), and accepts a
-  SOCKS5 login of any name / password. Tested with AJKVPN's own socks5 client (`share2_test.go`).
-- Settings shows, while sharing is on, a QR code / link `ajk://@172.20.10.1:1082?type=socks5#iPhone Hotspot`: AJKVPN on
-  the iPad / other phone / PC scans it and connects through this iPhone with TCP and UDP (whole device, games, calls).
-  The proxy setting (HTTP / PAC) stays for devices without AJKVPN (web and apps, no UDP).
-
-## 1.4.19 - Share VPN over Hotspot (works with Include All Networks)
-- iOS gives a VPN app no control over Personal Hotspot traffic, so guests (iPad, PC, phone) on the hotspot of a
-  connected iPhone get no internet with Include All Networks on. New Settings switch "Share VPN over Hotspot": the tunnel
-  extension runs a proxy on port 1082 (`gocore/share.go`): HTTP proxy (CONNECT + plain HTTP), SOCKS5 (TCP, no login)
-  and `/proxy.pac`, only for private / local addresses, through the same VPN server (also with WARP on). The guest sets
-  Wi-Fi > Configure Proxy > Automatic `http://172.20.10.1:1082/proxy.pac` (or Manual 172.20.10.1 : 1082).
-- While sharing, local network traffic always stays outside the tunnel (excludeLocalNetworks, Include Local Networks
-  greyed out), and on iOS 17.4+ excludeDeviceCommunication is set, so the guests can reach the iPhone with Include All on.
-- NSLocalNetworkUsageDescription added (app + extension). Proxy tested in `gocore/share_test.go`. UDP (games) is not
-  shared: SOCKS5 UDP ASSOCIATE is refused.
+## 1.4.21 - back to 1.4.18
+- "Share VPN over Hotspot" (1.4.19 / 1.4.20) removed: the code is 1.4.18 again, with a higher version number so it
+  installs over 1.4.20.
 
 ## 1.4.18 - hotspot: Include All / Local Networks off
 - Include All Networks and Include Local Networks are now OFF by default, and an update from an older version turns them

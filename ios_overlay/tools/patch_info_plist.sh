@@ -15,7 +15,4 @@ CAM="AJKVPN uses the camera to scan server QR codes."
 PHOTO="AJKVPN saves the QR code picture to your photos when you choose Save Image."
 $B -c "Set :NSCameraUsageDescription '$CAM'" "$P" 2>/dev/null || $B -c "Add :NSCameraUsageDescription string '$CAM'" "$P"
 $B -c "Set :NSPhotoLibraryAddUsageDescription '$PHOTO'" "$P" 2>/dev/null || $B -c "Add :NSPhotoLibraryAddUsageDescription string '$PHOTO'" "$P"
-# Share VPN over Hotspot: other devices connect to the proxy on this iPhone (local network).
-LAN="AJKVPN shares the VPN with devices on your Personal Hotspot when you turn on Share VPN over Hotspot."
-$B -c "Set :NSLocalNetworkUsageDescription '$LAN'" "$P" 2>/dev/null || $B -c "Add :NSLocalNetworkUsageDescription string '$LAN'" "$P"
 echo "Info.plist patched"

@@ -1,7 +1,5 @@
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import '../qr.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:url_launcher/url_launcher.dart';
 import '../l10n.dart';
@@ -209,13 +207,10 @@ const _ccOpts = [
 ];
 
 class _SettingsState extends State<SettingsSheet> {
-  /// Server for another device on this iPhone's hotspot (AJKVPN server type socks5, TCP + UDP).
-  static const hotspotLink = 'ajk://@172.20.10.1:1082?type=socks5#iPhone%20Hotspot';
-  Future<Uint8List?>? _hotspotQr;
-  late bool dnsOn, cache, all, local, apns, warp, share; late int cc;
+  late bool dnsOn, cache, all, local, apns, warp; late int cc;
   late final d1 = TextEditingController(text: widget.st.dns1), d2 = TextEditingController(text: widget.st.dns2);
   @override
-  void initState() { super.initState(); final s = widget.st; dnsOn = s.dnsOn; cache = s.dnsCache; all = s.includeAll; local = s.includeLocal; apns = s.includeApns; cc = s.congestion; warp = s.warp; share = s.hotspotShare;
+  void initState() { super.initState(); final s = widget.st; dnsOn = s.dnsOn; cache = s.dnsCache; all = s.includeAll; local = s.includeLocal; apns = s.includeApns; cc = s.congestion; warp = s.warp;
   }
 
   @override
@@ -238,37 +233,9 @@ class _SettingsState extends State<SettingsSheet> {
           !AppStore.canIncludeAll ? 'Needs iOS 16.4 or newer' : all ? 'All traffic goes through the VPN' : 'Off · some system traffic skips the VPN',
           all && AppStore.canIncludeAll, (v) => setState(() => all = v), enabled: AppStore.canIncludeAll),
       ToggleRow('Include Local Networks',
-          !AppStore.canIncludeLocal ? 'Needs iOS 14.2 or newer' : share ? 'Off while Share VPN over Hotspot is on' : local ? 'Wi-Fi devices go through the VPN too' : 'Off · printers, TVs, AirPlay stay reachable',
-          local && AppStore.canIncludeLocal && !share, (v) => setState(() => local = v), enabled: AppStore.canIncludeLocal && !share),
+          !AppStore.canIncludeLocal ? 'Needs iOS 14.2 or newer' : local ? 'Wi-Fi devices go through the VPN too' : 'Off · printers, TVs, AirPlay stay reachable',
+          local && AppStore.canIncludeLocal, (v) => setState(() => local = v), enabled: AppStore.canIncludeLocal),
       ToggleRow('Include APNs', apns ? 'App notifications come through the VPN' : 'Off · notifications use your own network', apns, (v) => setState(() => apns = v)),
-      // Personal Hotspot guests use the VPN through a proxy on this iPhone (works with Include All Networks on or off)
-      ToggleRow('Share VPN over Hotspot', share ? 'On · on the other device set proxy 172.20.10.1 port 1082' : 'Off · hotspot devices use their own connection',
-          share, (v) => setState(() => share = v)),
-      if (share) RowCard(onTap: () { Clipboard.setData(const ClipboardData(text: 'http://172.20.10.1:1082/proxy.pac')); Toaster.show(c, 'Copied'); },
-          child: Row(children: [Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(L.t('On the iPad / phone / PC'), style: TextStyle(color: p.tx, fontSize: 14, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 4),
-            Text(L.t('Wi-Fi > this iPhone (i) > Configure Proxy > Automatic, URL:'), style: TextStyle(color: p.mut, fontSize: 12)),
-            FitText('http://172.20.10.1:1082/proxy.pac', style: TextStyle(color: p.a, fontSize: 13, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 4),
-            Text(L.t('or Manual: server 172.20.10.1, port 1082. Connect the VPN on this iPhone first.'), style: TextStyle(color: p.mut, fontSize: 12)),
-          ])), Icon(Icons.copy, size: 18, color: p.mut)])),
-      // games / video calls (UDP): the other device runs AJKVPN with this iPhone as a SOCKS5 server
-      if (share) RowCard(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(L.t('Games and video calls'), style: TextStyle(color: p.tx, fontSize: 14, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 4),
-        Text(L.t('On the other device open AJKVPN, scan this QR code (or import the link) and connect. UDP works too.'), style: TextStyle(color: p.mut, fontSize: 12)),
-        const SizedBox(height: 8),
-        Center(child: FutureBuilder<Uint8List?>(future: _hotspotQr ??= Qr.render(hotspotLink), builder: (_, snap) => snap.data == null
-            ? const SizedBox(height: 40)
-            : ClipRRect(borderRadius: BorderRadius.circular(12), child: Image.memory(snap.data!, width: 170, height: 170)))),
-        const SizedBox(height: 8),
-        Row(children: [
-          Expanded(child: GradButton('Copy link', () { Clipboard.setData(const ClipboardData(text: hotspotLink)); Toaster.show(c, 'Copied'); }, ghost: true)),
-          const SizedBox(width: 8),
-          Expanded(child: GradButton('Share', () { Qr.shareText(hotspotLink); }, ghost: true)),
-        ]),
-      ])),
       // phone -> your server -> Cloudflare WARP (used from the next connect)
       ToggleRow('Cloudflare WARP', warp ? "On · websites see a Cloudflare IP, higher ping. Cloudflare's terms apply" : "Off · websites see your server's IP", warp, (v) => setState(() => warp = v)),
       RowCard(onTap: () { Clipboard.setData(ClipboardData(text: widget.st.deviceUuid)); Toaster.show(c, 'HWID copied'); },
@@ -281,7 +248,7 @@ class _SettingsState extends State<SettingsSheet> {
         Expanded(child: GradButton('Cancel', () => Navigator.pop(c), ghost: true)), const SizedBox(width: 10),
         Expanded(child: GradButton('Save', () {
           final s = widget.st;
-          s.dnsOn = dnsOn; s.dns1 = d1.text.trim(); s.dns2 = d2.text.trim(); s.dnsCache = cache; s.includeAll = all && AppStore.canIncludeAll; s.includeLocal = local && AppStore.canIncludeLocal; s.includeApns = apns; s.congestion = cc; s.warp = warp; s.hotspotShare = share;
+          s.dnsOn = dnsOn; s.dns1 = d1.text.trim(); s.dns2 = d2.text.trim(); s.dnsCache = cache; s.includeAll = all && AppStore.canIncludeAll; s.includeLocal = local && AppStore.canIncludeLocal; s.includeApns = apns; s.congestion = cc; s.warp = warp;
           s.mux = false; s.quic = false;
           s.changed(); Navigator.pop(c); widget.onSaved();
         })),
