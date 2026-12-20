@@ -11,6 +11,14 @@ hourly subscription auto-update.
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
 
+## 1.4.20 - hotspot sharing with UDP (games, video calls)
+- The share proxy on port 1082 now does SOCKS5 UDP ASSOCIATE (relay on the address the guest reached, e.g.
+  172.20.10.1; one tunnel UDP flow per destination, games on the game pool; idle 2 min; 256 flows), and accepts a
+  SOCKS5 login of any name / password. Tested with AJKVPN's own socks5 client (`share2_test.go`).
+- Settings shows, while sharing is on, a QR code / link `ajk://@172.20.10.1:1082?type=socks5#iPhone Hotspot`: AJKVPN on
+  the iPad / other phone / PC scans it and connects through this iPhone with TCP and UDP (whole device, games, calls).
+  The proxy setting (HTTP / PAC) stays for devices without AJKVPN (web and apps, no UDP).
+
 ## 1.4.19 - Share VPN over Hotspot (works with Include All Networks)
 - iOS gives a VPN app no control over Personal Hotspot traffic, so guests (iPad, PC, phone) on the hotspot of a
   connected iPhone get no internet with Include All Networks on. New Settings switch "Share VPN over Hotspot": the tunnel

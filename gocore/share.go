@@ -128,10 +128,37 @@ func (s *shareServer) socks(c *net.TCPConn, br *bufio.Reader) {
 	if _, err := io.ReadFull(br, h[:2]); err != nil {
 		return
 	}
-	if _, err := io.ReadFull(br, h[:int(h[1])]); err != nil {
+	nm := int(h[1])
+	if _, err := io.ReadFull(br, h[:nm]); err != nil {
 		return
 	}
-	c.Write([]byte{5, 0})
+	noAuth, pw := false, false
+	for _, m := range h[:nm] {
+		noAuth = noAuth || m == 0
+		pw = pw || m == 2
+	}
+	switch {
+	case noAuth:
+		c.Write([]byte{5, 0})
+	case pw: // a client that only offers a login (any name / password is fine on the hotspot)
+		c.Write([]byte{5, 2})
+		if _, err := io.ReadFull(br, h[:2]); err != nil { // version, name length
+			return
+		}
+		if _, err := io.ReadFull(br, h[:int(h[1])]); err != nil { // name
+			return
+		}
+		if _, err := io.ReadFull(br, h[:1]); err != nil { // password length
+			return
+		}
+		if _, err := io.ReadFull(br, h[:int(h[0])]); err != nil { // password
+			return
+		}
+		c.Write([]byte{1, 0})
+	default:
+		c.Write([]byte{5, 0xFF})
+		return
+	}
 	if _, err := io.ReadFull(br, h[:4]); err != nil || h[0] != 5 {
 		return
 	}
@@ -163,7 +190,11 @@ func (s *shareServer) socks(c *net.TCPConn, br *bufio.Reader) {
 		return
 	}
 	port := int(binary.BigEndian.Uint16(h))
-	if cmd != 1 { // UDP: not over the hotspot proxy
+	if cmd == 3 { // UDP ASSOCIATE: games, video calls, QUIC
+		s.associate(c, br)
+		return
+	}
+	if cmd != 1 {
 		socksRep(c, 7)
 		return
 	}
@@ -174,6 +205,190 @@ func (s *shareServer) socks(c *net.TCPConn, br *bufio.Reader) {
 	}
 	socksRep(c, 0)
 	s.pipe(c, br, t, nil)
+}
+
+// ---------------------------------------------------------------- SOCKS5 UDP
+
+// shareUDP: one destination of a UDP association, carried by its own tunnel UDP flow (games use the game pool).
+type shareUDP struct {
+	ch   chan []byte
+	hdr  []byte // the SOCKS UDP header for answers: 0 0 0 ATYP ADDR PORT
+	used atomicTime
+}
+
+type atomicTime struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (a *atomicTime) set(t time.Time) { a.mu.Lock(); a.t = t; a.mu.Unlock() }
+func (a *atomicTime) get() time.Time  { a.mu.Lock(); defer a.mu.Unlock(); return a.t }
+
+const (
+	shareUDPIdle     = 2 * time.Minute
+	shareUDPMaxFlows = 256
+)
+
+func (s *shareServer) associate(c *net.TCPConn, br *bufio.Reader) {
+	la, _ := c.LocalAddr().(*net.TCPAddr)
+	ra, _ := c.RemoteAddr().(*net.TCPAddr)
+	if la == nil || ra == nil || la.IP.To4() == nil {
+		socksRep(c, 1)
+		return
+	}
+	// the relay on the same address the guest reached (172.20.10.1 on a hotspot)
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: la.IP})
+	if err != nil {
+		socksRep(c, 1)
+		return
+	}
+	defer pc.Close()
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	ip := la.IP.To4()
+	c.Write([]byte{5, 0, 0, 1, ip[0], ip[1], ip[2], ip[3], byte(port >> 8), byte(port)})
+	c.SetDeadline(time.Time{})
+
+	var mu sync.Mutex
+	flows := map[string]*shareUDP{}
+	var peer *net.UDPAddr
+	done := make(chan struct{})
+	closeAll := func() {
+		mu.Lock()
+		for k, f := range flows {
+			close(f.ch)
+			delete(flows, k)
+		}
+		mu.Unlock()
+	}
+	defer closeAll()
+
+	// answers: tunnel -> guest
+	reply := func(f *shareUDP, d []byte) {
+		mu.Lock()
+		to := peer
+		mu.Unlock()
+		if to == nil {
+			return
+		}
+		pc.WriteToUDP(append(append([]byte(nil), f.hdr...), d...), to)
+		s.count(0, len(d))
+	}
+	open := func(key, host string, port int, f *shareUDP) {
+		t, err := s.up.openUDP(host, port)
+		if err != nil {
+			mu.Lock()
+			if flows[key] == f { // else it was already closed (idle / association ended)
+				delete(flows, key)
+				close(f.ch)
+			}
+			mu.Unlock()
+			return
+		}
+		go func() {
+			for {
+				d, err := t.recv()
+				if err != nil || d == nil {
+					mu.Lock()
+					if flows[key] == f {
+						delete(flows, key)
+						close(f.ch)
+					}
+					mu.Unlock()
+					return
+				}
+				f.used.set(time.Now())
+				reply(f, d)
+			}
+		}()
+		for d := range f.ch {
+			if t.send(d) != nil {
+				break
+			}
+			s.count(len(d), 0)
+		}
+		t.close()
+		for range f.ch {
+		}
+	}
+	// idle flows go away (a game that stopped, finished DNS lookups)
+	go func() {
+		tk := time.NewTicker(20 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-tk.C:
+				mu.Lock()
+				for k, f := range flows {
+					if now.Sub(f.used.get()) > shareUDPIdle {
+						close(f.ch)
+						delete(flows, k)
+					}
+				}
+				mu.Unlock()
+			}
+		}
+	}()
+	// guest -> tunnel
+	go func() {
+		defer close(done)
+		b := make([]byte, 64<<10)
+		for {
+			n, from, err := pc.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			if !from.IP.Equal(ra.IP) || n < 10 || b[2] != 0 { // only the guest that asked; no fragments
+				continue
+			}
+			var host string
+			o := 4
+			switch b[3] {
+			case 1:
+				host = ipString(binary.BigEndian.Uint32(b[4:8]))
+				o = 8
+			case 3:
+				l := int(b[4])
+				if 5+l+2 > n {
+					continue
+				}
+				host = string(b[5 : 5+l])
+				o = 5 + l
+			default: // IPv6: the tunnel is IPv4 only
+				continue
+			}
+			if o+2 > n {
+				continue
+			}
+			dport := int(binary.BigEndian.Uint16(b[o : o+2]))
+			hdrEnd := o + 2
+			data := append([]byte(nil), b[hdrEnd:n]...)
+			key := host + ":" + strconv.Itoa(dport)
+			mu.Lock()
+			peer = from
+			f := flows[key]
+			if f == nil {
+				if len(flows) >= shareUDPMaxFlows {
+					mu.Unlock()
+					continue
+				}
+				f = &shareUDP{ch: make(chan []byte, 128), hdr: append([]byte{0, 0, 0}, b[3:hdrEnd]...)}
+				flows[key] = f
+				go open(key, host, dport, f)
+			}
+			f.used.set(time.Now())
+			select {
+			case f.ch <- data:
+			default: // queue full: drop like a busy network would
+			}
+			mu.Unlock()
+		}
+	}()
+	// the association lives as long as the guest keeps the TCP connection open
+	io.Copy(io.Discard, br)
+	pc.Close()
+	<-done
 }
 
 // ---------------------------------------------------------------- HTTP proxy

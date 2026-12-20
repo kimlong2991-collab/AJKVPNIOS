@@ -141,3 +141,81 @@ func TestShare(t *testing.T) {
 	}
 	t.Log(string(b))
 }
+
+type udpEcho struct{ c *net.UDPConn }
+
+func (u *udpEcho) send(d []byte) error { _, err := u.c.Write(d); return err }
+func (u *udpEcho) recv() ([]byte, error) {
+	b := make([]byte, 2048)
+	n, err := u.c.Read(b)
+	if err != nil {
+		return nil, err
+	}
+	return b[:n], nil
+}
+func (u *udpEcho) close() { u.c.Close() }
+
+type udpUp struct{ directUp }
+
+func (udpUp) openUDP(h string, p int) (udpTunnel, error) {
+	a, _ := net.ResolveUDPAddr("udp4", net.JoinHostPort(h, fmtInt(p)))
+	c, err := net.DialUDP("udp4", nil, a)
+	if err != nil {
+		return nil, err
+	}
+	return &udpEcho{c}, nil
+}
+
+func TestShareUDP(t *testing.T) {
+	// UDP echo origin
+	ol, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, a, err := ol.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			ol.WriteToUDP(append([]byte("ECHO "), b[:n]...), a)
+		}
+	}()
+	op := ol.LocalAddr().(*net.UDPAddr).Port
+	s, err := startShare(udpUp{}, func(int, int) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.stop()
+	// login with a password (like AJKVPN's socks5 client with a user set)
+	c, _ := net.Dial("tcp", "127.0.0.1:1082")
+	c.Write([]byte{5, 1, 2})
+	r := make([]byte, 2)
+	io.ReadFull(c, r)
+	if r[1] != 2 {
+		t.Fatalf("method %v", r)
+	}
+	c.Write([]byte{1, 1, 'u', 1, 'p'})
+	io.ReadFull(c, r)
+	c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	rb := make([]byte, 10)
+	io.ReadFull(c, rb)
+	if rb[1] != 0 {
+		t.Fatalf("assoc %v", rb)
+	}
+	relay := &net.UDPAddr{IP: net.IP(rb[4:8]), Port: int(rb[8])<<8 | int(rb[9])}
+	u, _ := net.DialUDP("udp4", nil, relay)
+	for i := 0; i < 3; i++ {
+		pkt := append([]byte{0, 0, 0, 1, 127, 0, 0, 1, byte(op >> 8), byte(op)}, []byte("game"+fmtInt(i))...)
+		u.Write(pkt)
+		u.SetReadDeadline(time.Now().Add(2 * time.Second))
+		b := make([]byte, 2048)
+		n, err := u.Read(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b[10:n]) != "ECHO game"+fmtInt(i) || b[3] != 1 {
+			t.Fatalf("got %q", b[:n])
+		}
+	}
+	c.Close()
+	time.Sleep(100 * time.Millisecond)
+}

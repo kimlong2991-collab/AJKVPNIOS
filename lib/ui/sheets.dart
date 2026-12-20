@@ -1,5 +1,7 @@
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../qr.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:url_launcher/url_launcher.dart';
 import '../l10n.dart';
@@ -207,6 +209,9 @@ const _ccOpts = [
 ];
 
 class _SettingsState extends State<SettingsSheet> {
+  /// Server for another device on this iPhone's hotspot (AJKVPN server type socks5, TCP + UDP).
+  static const hotspotLink = 'ajk://@172.20.10.1:1082?type=socks5#iPhone%20Hotspot';
+  Future<Uint8List?>? _hotspotQr;
   late bool dnsOn, cache, all, local, apns, warp, share; late int cc;
   late final d1 = TextEditingController(text: widget.st.dns1), d2 = TextEditingController(text: widget.st.dns2);
   @override
@@ -248,6 +253,22 @@ class _SettingsState extends State<SettingsSheet> {
             const SizedBox(height: 4),
             Text(L.t('or Manual: server 172.20.10.1, port 1082. Connect the VPN on this iPhone first.'), style: TextStyle(color: p.mut, fontSize: 12)),
           ])), Icon(Icons.copy, size: 18, color: p.mut)])),
+      // games / video calls (UDP): the other device runs AJKVPN with this iPhone as a SOCKS5 server
+      if (share) RowCard(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(L.t('Games and video calls'), style: TextStyle(color: p.tx, fontSize: 14, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 4),
+        Text(L.t('On the other device open AJKVPN, scan this QR code (or import the link) and connect. UDP works too.'), style: TextStyle(color: p.mut, fontSize: 12)),
+        const SizedBox(height: 8),
+        Center(child: FutureBuilder<Uint8List?>(future: _hotspotQr ??= Qr.render(hotspotLink), builder: (_, snap) => snap.data == null
+            ? const SizedBox(height: 40)
+            : ClipRRect(borderRadius: BorderRadius.circular(12), child: Image.memory(snap.data!, width: 170, height: 170)))),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(child: GradButton('Copy link', () { Clipboard.setData(const ClipboardData(text: hotspotLink)); Toaster.show(c, 'Copied'); }, ghost: true)),
+          const SizedBox(width: 8),
+          Expanded(child: GradButton('Share', () { Qr.shareText(hotspotLink); }, ghost: true)),
+        ]),
+      ])),
       // phone -> your server -> Cloudflare WARP (used from the next connect)
       ToggleRow('Cloudflare WARP', warp ? "On · websites see a Cloudflare IP, higher ping. Cloudflare's terms apply" : "Off · websites see your server's IP", warp, (v) => setState(() => warp = v)),
       RowCard(onTap: () { Clipboard.setData(ClipboardData(text: widget.st.deviceUuid)); Toaster.show(c, 'HWID copied'); },
