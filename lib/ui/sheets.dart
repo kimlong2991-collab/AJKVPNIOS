@@ -6,6 +6,7 @@ import '../l10n.dart';
 import '../profile.dart';
 import '../store.dart';
 import '../theme.dart';
+import '../wallpaper.dart';
 import 'flag_text.dart';
 import 'ui_scale.dart';
 import 'widgets.dart';
@@ -258,17 +259,53 @@ class _SettingsState extends State<SettingsSheet> {
 }
 
 // ====================================================================== theme
-class ThemeSheet extends StatelessWidget {
+class ThemeSheet extends StatefulWidget {
   final AppStore st; final ValueChanged<String> onPick;
   const ThemeSheet(this.st, this.onPick, {super.key});
   @override
+  State<ThemeSheet> createState() => _ThemeSheetState();
+}
+
+class _ThemeSheetState extends State<ThemeSheet> {
+  bool busy = false;
+  AppStore get st => widget.st;
+
+  Future<void> _choose() async {
+    if (busy) return;
+    setState(() => busy = true);
+    bool ok = false;
+    try { ok = await Wallpaper.pick(); } catch (_) {}
+    if (!ok) { if (mounted) setState(() => busy = false); return; }
+    // the Smart theme takes the picture's colours and is shown at once
+    final smart = await Wallpaper.smartPalette(Wallpaper.bytes!);
+    smartTheme = smart;
+    st.smartSaved = smart == null ? '' : Wallpaper.encode(smart);
+    st.changed();
+    if (!mounted) return;
+    setState(() => busy = false);
+    if (smart != null) widget.onPick(smartId);
+    Toaster.show(context, 'Wallpaper set · Smart theme from its colours');
+  }
+
+  Future<void> _remove() async {
+    await Wallpaper.clear();
+    final wasSmart = st.themeId == smartId;
+    smartTheme = null;
+    st.smartSaved = '';
+    st.changed();
+    if (wasSmart) widget.onPick(defaultThemeId);
+    if (mounted) setState(() {});
+  }
+
+  @override
   Widget build(BuildContext c) {
     final p = c.pal;
+    final wall = Wallpaper.bytes;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       sheetTitle(c, 'Theme'),
       const SizedBox(height: 8),
       GridView.count(crossAxisCount: 3, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(), mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 1.05, children: [
-        for (final t in themes) GestureDetector(onTap: () { onPick(t.id); Navigator.pop(c); }, child: AnimatedContainer(
+        for (final t in allThemes) GestureDetector(onTap: () { widget.onPick(t.id); Navigator.pop(c); }, child: AnimatedContainer(
           duration: const Duration(milliseconds: 200), padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(color: t.bg, borderRadius: BorderRadius.circular(16),
               border: Border.all(color: st.themeId == t.id ? t.a : p.mut.withOpacity(.2), width: st.themeId == t.id ? 2.5 : 1)),
@@ -281,6 +318,35 @@ class ThemeSheet extends StatelessWidget {
             const SizedBox(height: 6),
             FitText(L.theme(t.name), style: TextStyle(color: t.tx, fontSize: 12, fontWeight: FontWeight.w600)),
           ]))),
+      ]),
+      // ---- wallpaper: own picture behind the app, Smart theme from its colours
+      const SizedBox(height: 18),
+      Text(L.t('Wallpaper'), style: TextStyle(color: p.tx, fontSize: 15.5, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 4),
+      Text(L.t('Your own picture behind the app. The Smart theme takes its colours.'), style: TextStyle(color: p.mut, fontSize: 12)),
+      const SizedBox(height: 10),
+      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        ClipRRect(borderRadius: BorderRadius.circular(12), child: Container(width: 64, height: 110, color: p.card2,
+            child: wall != null
+                ? Image.memory(wall, fit: BoxFit.cover, gaplessPlayback: true)
+                : Center(child: Text(L.t('No wallpaper'), textAlign: TextAlign.center, style: TextStyle(color: p.mut, fontSize: 10.5))))),
+        const SizedBox(width: 12),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          busy ? const Center(child: Padding(padding: EdgeInsets.all(10), child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5))))
+               : GradButton('Choose image', _choose),
+          if (wall != null) ...[
+            const SizedBox(height: 8),
+            GradButton('Remove', _remove, ghost: true),
+            const SizedBox(height: 6),
+            Row(children: [
+              Text(L.t('Dim'), style: TextStyle(color: p.mut, fontSize: 12.5)),
+              Expanded(child: Slider(value: Wallpaper.dim, min: 0, max: 0.8, activeColor: p.a,
+                  onChanged: (v) => setState(() => Wallpaper.setDim(v)),
+                  onChangeEnd: (v) { st.wallDim = Wallpaper.dim; st.changed(); })),
+              SizedBox(width: 34, child: Text('${(Wallpaper.dim * 100).round()}%', style: TextStyle(color: p.mut, fontSize: 12))),
+            ]),
+          ],
+        ])),
       ]),
     ]);
   }

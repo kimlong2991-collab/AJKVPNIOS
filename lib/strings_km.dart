@@ -229,10 +229,17 @@ const Map<String, String> kmStrings = {
   'Move %d': 'ផ្លាស់ទី %d',
   'in %d days': 'នៅសល់ %d ថ្ងៃ',
   '%d days ago': '%d ថ្ងៃមុន',
+  'Wallpaper': 'ផ្ទាំងខាងក្រោយ',
+  'Your own picture behind the app. The Smart theme takes its colours.': 'ដាក់រូបរបស់អ្នកនៅខាងក្រោយ App។ Theme ឆ្លាតវៃ យកពណ៌ពីរូបនោះ។',
+  'No wallpaper': 'គ្មានរូប',
+  'Remove': 'លុបចេញ',
+  'Dim': 'ងងឹត',
+  'Wallpaper set · Smart theme from its colours': 'បានដាក់ផ្ទាំងខាងក្រោយ · Theme ឆ្លាតវៃ តាមពណ៌រូប',
 };
 
 /// Theme picker names ("Light" is also the scanner's torch button, so these have their own table).
 const Map<String, String> kmThemes = {
+  'Smart': 'ឆ្លាតវៃ (តាមរូប)',
   'Midnight': 'យប់ជ្រៅ',
   'Ocean': 'សមុទ្រ',
   'Sunset': 'ថ្ងៃលិច',

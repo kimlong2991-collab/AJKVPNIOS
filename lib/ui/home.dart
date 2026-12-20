@@ -9,6 +9,7 @@ import '../profile.dart';
 import '../qr.dart';
 import '../store.dart';
 import '../theme.dart';
+import '../wallpaper.dart';
 import 'flag_text.dart';
 import 'fx.dart';
 import 'lang_sheet.dart';
@@ -280,7 +281,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
     final key = st.currentGroup ?? 'all';
     final waterfall = key != _listKey; _listKey = key;
     return Scaffold(
-      key: scaffold, backgroundColor: p.bg, drawer: _drawer(c), drawerScrimColor: Colors.black54,
+      key: scaffold, backgroundColor: Wallpaper.has ? Colors.transparent : p.bg, drawer: _drawer(c), drawerScrimColor: Colors.black54,
       onDrawerChanged: (open) { _drawerOpen = open; open ? drawerAc.forward() : drawerAc.reverse(); },
       body: SafeArea(bottom: false, child: Column(children: [
         _header(c),

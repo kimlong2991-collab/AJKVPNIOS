@@ -36,7 +36,15 @@ final List<Palette> themes = [
 ];
 
 const defaultThemeId = 'light';
-Palette themeById(String? id) => themes.firstWhere((t) => t.id == id, orElse: () => themes.firstWhere((t) => t.id == defaultThemeId));
+
+/// "Smart": made from the wallpaper's colours (wallpaper.dart). Null without a wallpaper.
+const smartId = 'smart';
+Palette? smartTheme;
+
+/// The themes to choose from: Smart first when there is one.
+List<Palette> get allThemes => [if (smartTheme != null) smartTheme!, ...themes];
+
+Palette themeById(String? id) => allThemes.firstWhere((t) => t.id == id, orElse: () => themes.firstWhere((t) => t.id == defaultThemeId));
 
 /// Provides the (animated) palette to the tree.
 class PaletteScope extends InheritedWidget {

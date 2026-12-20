@@ -11,6 +11,17 @@ hourly subscription auto-update.
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
 
+## 1.4.22 - wallpaper and Smart theme (like Android)
+- Theme > Wallpaper: "Choose image" opens the photo picker (no photo permission on iOS 14+); Swift turns the picture
+  upright, scales it to the screen and keeps it as a JPEG in Application Support (`WallpaperPicker` in QrBridge.swift,
+  methods wallpaperPick / wallpaperLoad / wallpaperClear on the ajk/qr channel). Shown behind the whole app (center
+  crop) with a dim layer in the theme's background colour ("Dim" 0 - 80 %, default 35 %). "Remove" brings back the
+  plain background.
+- "Smart" theme from the wallpaper's colours (same steps as Android's Wallpaper.kt, `lib/wallpaper.dart`): light / dark
+  from the picture's brightness, background and cards tinted with its main colour, accents from its two strongest
+  colours. Chosen at once with a new picture, listed first among the themes, gone with the wallpaper.
+- With a wallpaper, cards, panels and sheets are 80 % opaque (`Wallpaper.see`).
+
 ## 1.4.21 - back to 1.4.18
 - "Share VPN over Hotspot" (1.4.19 / 1.4.20) removed: the code is 1.4.18 again, with a higher version number so it
   installs over 1.4.20.

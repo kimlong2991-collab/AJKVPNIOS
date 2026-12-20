@@ -46,6 +46,14 @@ final class QrBridge: NSObject {
             result(QrBridge.share([url]))
         case "shareText":
             result(QrBridge.share([a["text"] as? String ?? ""]))
+        case "wallpaperPick":                        // Theme > Wallpaper > Choose image
+            guard let top = QrBridge.topController() else { result(nil); return }
+            WallpaperPicker.shared.pick(from: top, result)
+        case "wallpaperLoad":
+            result(WallpaperPicker.load().map { FlutterStandardTypedData(bytes: $0) })
+        case "wallpaperClear":
+            WallpaperPicker.clear()
+            result(true)
         default: result(FlutterMethodNotImplemented)
         }
     }
@@ -612,4 +620,90 @@ final class QrScanFrame: UIView {
 @available(iOS 14.0, *)
 extension QrScanViewController: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) { pickerFinished(picker, results) }
+}
+
+
+/// Wallpaper (Theme > Wallpaper, like the Android app): the user's own picture behind the app. Picked with the photo
+/// picker (no photo permission on iOS 14+), turned upright, scaled to the screen and kept as a JPEG in Application
+/// Support, so the original can be deleted from Photos.
+final class WallpaperPicker: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+    static let shared = WallpaperPicker()
+    private var pending: FlutterResult?
+
+    static var file: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("wallpaper.jpg")
+    }
+
+    static func load() -> Data? { try? Data(contentsOf: file) }
+    static func clear() { try? FileManager.default.removeItem(at: file) }
+
+    func pick(from top: UIViewController, _ result: @escaping FlutterResult) {
+        guard pending == nil else { result(nil); return }
+        pending = result
+        if #available(iOS 14.0, *) {
+            var config = PHPickerConfiguration()
+            config.filter = .images
+            config.selectionLimit = 1
+            let picker = PHPickerViewController(configuration: config)
+            picker.delegate = self
+            top.present(picker, animated: true)
+        } else {
+            let picker = UIImagePickerController()
+            picker.sourceType = .photoLibrary
+            picker.mediaTypes = ["public.image"]
+            picker.delegate = self
+            top.present(picker, animated: true)
+        }
+    }
+
+    fileprivate func finish(_ image: UIImage?) {
+        guard let r = pending else { return }
+        pending = nil
+        guard let img = image else { r(nil); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = WallpaperPicker.prepare(img)
+            if let d = data { try? d.write(to: WallpaperPicker.file, options: .atomic) }
+            DispatchQueue.main.async { r(data.map { FlutterStandardTypedData(bytes: $0) }) }
+        }
+    }
+
+    /// Upright (draw() applies the photo's orientation), longest side at most the screen's pixels (max 2000), JPEG.
+    static func prepare(_ img: UIImage) -> Data? {
+        let screen = UIScreen.main.bounds.size
+        let target = min(max(screen.width, screen.height) * UIScreen.main.scale, 2000)
+        let s = img.size
+        guard s.width > 0, s.height > 0 else { return nil }
+        let k = min(1, target / max(s.width, s.height))
+        let size = CGSize(width: max(1, floor(s.width * k)), height: max(1, floor(s.height * k)))
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = 1
+        fmt.opaque = true
+        let out = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in img.draw(in: CGRect(origin: .zero, size: size)) }
+        return out.jpegData(compressionQuality: 0.88)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        let img = info[.originalImage] as? UIImage
+        picker.dismiss(animated: true) { [weak self] in self?.finish(img) }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true) { [weak self] in self?.finish(nil) }
+    }
+}
+
+@available(iOS 14.0, *)
+extension WallpaperPicker: PHPickerViewControllerDelegate {
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        let provider = results.first?.itemProvider
+        picker.dismiss(animated: true) { [weak self] in
+            guard let self = self else { return }
+            guard let p = provider, p.canLoadObject(ofClass: UIImage.self) else { self.finish(nil); return }
+            p.loadObject(ofClass: UIImage.self) { object, _ in
+                DispatchQueue.main.async { self.finish(object as? UIImage) }
+            }
+        }
+    }
 }

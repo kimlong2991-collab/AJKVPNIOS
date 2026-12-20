@@ -11,6 +11,8 @@ import 'err_text.dart';
 import 'l10n.dart';
 import 'native.dart';
 import 'profile.dart';
+import 'theme.dart';
+import 'wallpaper.dart';
 
 class ServerEntry {
   static const pingNone = -1, pingTesting = -2, pingFailed = -3;
@@ -103,6 +105,9 @@ class AppStore extends ChangeNotifier {
   /// Cloudflare WARP: phone -> your server -> WARP, websites see a Cloudflare address. Off at first (like Android).
   bool warp = false;
   String themeId = defaultTheme;
+  /// Wallpaper dim (0 - 0.8) and the Smart theme made from the wallpaper (wallpaper.dart).
+  double wallDim = Wallpaper.defaultDim;
+  String smartSaved = '';
   String lang = L.en;
   static const defaultTheme = 'light';
   String deviceUuid = '', deviceName = '', devicePub = '', deviceOs = 'iOS', deviceOsVersion = '', deviceModel = '';
@@ -179,6 +184,12 @@ class AppStore extends ChangeNotifier {
     quic = _p.getBool('quic') ?? false;
     warp = _p.getBool('warp') ?? false;
     themeId = _p.getString('theme') ?? defaultTheme;
+    wallDim = (_p.getDouble('wall_dim') ?? Wallpaper.defaultDim).clamp(0.0, 0.8);
+    smartSaved = _p.getString('smart') ?? '';
+    await Wallpaper.load();
+    Wallpaper.dim = wallDim;
+    smartTheme = Wallpaper.has ? Wallpaper.decode(smartSaved) : null;
+    if (themeId == smartId && smartTheme == null) themeId = defaultTheme;
     // first start: follows the phone's language; afterwards the choice made in the menu
     lang = _p.getString('lang') ?? (PlatformDispatcher.instance.locale.languageCode == L.km ? L.km : L.en);
     L.lang = lang;
@@ -213,7 +224,7 @@ class AppStore extends ChangeNotifier {
     if (currentGroup == null) { _p.remove('cur_group'); } else { _p.setString('cur_group', currentGroup!); }
     if (selectedId == null) { _p.remove('selected'); } else { _p.setString('selected', selectedId!); }
     _p.setString('dns1', dns1); _p.setString('dns2', dns2); _p.setBool('bypass_lan', bypassLan); _p.setInt('congestion', congestion);
-    _p.setBool('dns_cache', dnsCache); _p.setBool('include_all', includeAll); _p.setBool('include_local', includeLocal); _p.setBool('include_apns', includeApns); _p.setBool('dns_on', dnsOn); _p.setString('theme', themeId); _p.setString('lang', lang);
+    _p.setBool('dns_cache', dnsCache); _p.setBool('include_all', includeAll); _p.setBool('include_local', includeLocal); _p.setBool('include_apns', includeApns); _p.setBool('dns_on', dnsOn); _p.setString('theme', themeId); _p.setString('lang', lang); _p.setDouble('wall_dim', wallDim); _p.setString('smart', smartSaved);
     _p.setBool('mux', mux); _p.setInt('mux_sessions', muxSessions); _p.setBool('quic', quic); _p.setBool('warp', warp);
   }
 

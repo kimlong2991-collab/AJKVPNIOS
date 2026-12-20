@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'l10n.dart';
 import 'store.dart';
 import 'theme.dart';
+import 'wallpaper.dart';
 import 'ui/home.dart';
 import 'ui/ui_scale.dart';
 
@@ -80,7 +81,10 @@ class _AjkAppState extends State<AjkApp> with SingleTickerProviderStateMixin {
     super.initState();
     from = to = themeById(widget.st.themeId);
     ac.value = 1;
+    Wallpaper.rev.addListener(_wall);
   }
+
+  void _wall() { if (mounted) setState(() {}); }
 
   void pickTheme(String id) {
     final cur = Palette.lerp(from, to, Curves.easeOut.transform(ac.value));
@@ -93,18 +97,25 @@ class _AjkAppState extends State<AjkApp> with SingleTickerProviderStateMixin {
   Widget build(BuildContext context) => AnimatedBuilder(
         animation: ac,
         builder: (_, __) {
-          final p = Palette.lerp(from, to, Curves.easeOut.transform(ac.value));
+          final base = Palette.lerp(from, to, Curves.easeOut.transform(ac.value));
+          final p = Wallpaper.see(base);              // cards 80 % opaque over a wallpaper
+          final wall = Wallpaper.bytes;
           SystemChrome.setSystemUIOverlayStyle(p.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark);
           return PaletteScope(p: p, child: MaterialApp(
             debugShowCheckedModeBanner: false, title: 'AJKVPN',
-            theme: ThemeData(brightness: p.dark ? Brightness.dark : Brightness.light, scaffoldBackgroundColor: p.bg, useMaterial3: true,
+            theme: ThemeData(brightness: p.dark ? Brightness.dark : Brightness.light, scaffoldBackgroundColor: wall != null ? Colors.transparent : p.bg, useMaterial3: true,
                 colorScheme: ColorScheme.fromSeed(seedColor: p.a, brightness: p.dark ? Brightness.dark : Brightness.light)),
-            builder: (_, child) => UiScale(child: child!),        // same compact size on every iPhone
+            // same compact size on every iPhone; the wallpaper with the dim layer behind everything
+            builder: (_, child) => wall == null ? UiScale(child: child!) : Stack(fit: StackFit.expand, children: [
+              Image.memory(wall, fit: BoxFit.cover, gaplessPlayback: true),
+              ColoredBox(color: p.bg.withOpacity(Wallpaper.dim)),
+              UiScale(child: child!),
+            ]),
             home: HomePage(widget.st, pickTheme),
           ));
         },
       );
 
   @override
-  void dispose() { ac.dispose(); super.dispose(); }
+  void dispose() { Wallpaper.rev.removeListener(_wall); ac.dispose(); super.dispose(); }
 }
