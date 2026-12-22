@@ -1,7 +1,7 @@
 # AJKVPN for iOS (Flutter)
 
 Port of the Android client (`AJKVPN.zip`) to Flutter + a Network Extension whose VPN engine is written in **Go** (`gocore/`).
-UI, 17 themes (4 holiday themes), folders, subscriptions, settings, link format and the wire protocol match the Android app.
+UI, 19 themes (AnajakVPN and 5 holiday themes), folders, subscriptions, settings, link format and the wire protocol match the Android app.
 
 **Transports:** WebSocket · XHTTP · gRPC · AJKDNS (TXT / DNSKEY, custom resolver) · AJKDNS2 (TXT / DNSKEY) · SOCKS5, security none / TLS,
 WS + HTTP proxy + payload. Locked links `ajk://L1.` and `ajk://L2.` (device key in the Keychain), congestion BBR/CUBIC request, DNS cache,
@@ -10,6 +10,14 @@ hourly subscription auto-update.
 ## Status: written, NOT compiled
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
+
+## 1.4.24 - AnajakVPN and Water Festival themes (like Android)
+- **AnajakVPN**: black sky with drifting stars (faster while connecting), glass cards, gold title, glossy power button
+  (red = off, amber = connecting, green = on), night sheets, menu icons in their own colours, font Dangrek (Khmer + Latin,
+  SIL OFL 1.1). All of it in `lib/ui/night.dart`; other themes keep their look and the system font.
+- **Water Festival** (Bon Om Touk): Royal Palace at full moon, racing boats with paddling crews, lotus floats with candles,
+  fireworks, paper lanterns (`Holiday.water` in `lib/holiday_art.dart`).
+- Theme sheet: "Special themes".
 
 ## 1.4.23 - holiday themes (like Android)
 - Theme > "Holiday themes": Christmas (snow, pines, cabin, lights), New Year (city, fireworks, the coming year in gold),

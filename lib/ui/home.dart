@@ -11,6 +11,7 @@ import '../store.dart';
 import '../theme.dart';
 import '../wallpaper.dart';
 import 'holiday.dart';
+import 'night.dart';
 import 'flag_text.dart';
 import 'fx.dart';
 import 'lang_sheet.dart';
@@ -284,7 +285,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
     // the footer: 12 + 74 (power button) + 12 + the home indicator; the holiday scene stands on it
     final pad = MediaQuery.of(c).padding;
     return Stack(fit: StackFit.expand, children: [
-      HolidayBackdrop(p: p, effects: st.holidayFx, footer: 98 + pad.bottom, top: pad.top),
+      HolidayBackdrop(p: p, effects: st.holidayFx, footer: 98 + pad.bottom, top: pad.top, mood: Night.mood(st.status)),
       Scaffold(
       key: scaffold, backgroundColor: Colors.transparent, drawer: _drawer(c), drawerScrimColor: Colors.black54,
       onDrawerChanged: (open) { _drawerOpen = open; open ? drawerAc.forward() : drawerAc.reverse(); },
@@ -339,7 +340,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
       onTap: () { sub.collapsed = !sub.collapsed; st.changed(); },
       onLongPressStart: (d) { final g = st.group(sub.groupId); if (g != null) chipMenu(g, d.globalPosition); },
       child: Container(margin: const EdgeInsets.only(top: 4, bottom: 8),
-        decoration: BoxDecoration(borderRadius: BorderRadius.circular(16), color: p.card),
+        decoration: Night.card(p, 16),
         child: DecoratedBox(
           decoration: BoxDecoration(borderRadius: BorderRadius.circular(16),
               gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [p.a.withOpacity(.22), p.b.withOpacity(.10)])),
@@ -394,16 +395,16 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
     final p = c.pal;
     final sub = switch (st.status) {
       VpnStatus.idle => 'Not connected', VpnStatus.connecting => 'Connecting…', VpnStatus.connected => 'Connected', VpnStatus.error => 'Connection failed' };
-    final col = st.status == VpnStatus.connected ? Palette.ok : st.status == VpnStatus.error ? Palette.bad : p.mut;
+    final col = st.status == VpnStatus.connected ? Palette.ok : st.status == VpnStatus.error ? Palette.bad : Night.on(p) ? Night.orb1[Night.mood(st.status)] : p.mut;
     return Padding(padding: const EdgeInsets.fromLTRB(8, 8, 10, 8), child: Row(children: [
       GestureDetector(behavior: HitTestBehavior.opaque, onTap: () => scaffold.currentState?.openDrawer(),
-        child: SizedBox(width: 38, height: 40, child: Center(child: AnimatedBuilder(animation: drawerAc,
+        child: Container(width: 38, height: Night.on(p) ? 38 : 40, decoration: Night.on(p) ? Night.tile : null, child: Center(child: AnimatedBuilder(animation: drawerAc,
           builder: (_, __) => CustomPaint(size: const Size(18, 14), painter: _BarsPainter(p.tx, Curves.easeOut.transform(drawerAc.value))))))),
       const SizedBox(width: 6),
       AnimLogo(size: 40, angry: st.status == VpnStatus.error),
       const SizedBox(width: 10),
       Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        ShaderMask(shaderCallback: (r) => p.grad.createShader(r), child: const Text('AJKVPN', maxLines: 1, softWrap: false, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, letterSpacing: .3, color: Colors.white))),
+        ShaderMask(shaderCallback: (r) => (Night.on(p) ? const LinearGradient(colors: [Night.gold, Night.gold]) : p.grad).createShader(r), child: const Text('AJKVPN', maxLines: 1, softWrap: false, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, letterSpacing: .3, color: Colors.white))),
         AnimatedSwitcher(duration: const Duration(milliseconds: 220), child: FitText(L.t(sub), key: ValueKey(sub), style: TextStyle(color: col, fontSize: 12, fontWeight: FontWeight.w600))),
       ])),
       const SizedBox(width: 4),
@@ -417,7 +418,8 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
 
   /// Header button: 38 x 38, icon in the accent colour (same as Android).
   Widget _hd(String tip, VoidCallback f, Widget icon) => Tooltip(message: L.t(tip), child: InkResponse(onTap: f, radius: 22,
-      child: SizedBox(width: 38, height: 38, child: Center(child: icon))));
+      child: Container(width: 38, height: 38, margin: Night.on(context.pal) ? const EdgeInsets.only(left: 4) : null,
+          decoration: Night.on(context.pal) ? Night.tile : null, child: Center(child: icon))));
 
   /// assets/logo.png (the same icon as the Android app).
   Widget _logo(double size, {double radius = 12, bool shadow = false}) => Container(width: size, height: size,
@@ -495,7 +497,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
       onTap: () { if (pr.notice) { toast('Renew it, then update the subscription'); } else { st.select(e.id); _waveCenter = _cur.indexWhere((x) => x.e == e); wave.forward(from: 0); } },
       onLongPressStart: (d) => cardMenu(e, d.globalPosition),
       child: Container(margin: const EdgeInsets.only(bottom: 7),
-        decoration: BoxDecoration(borderRadius: BorderRadius.circular(14), color: p.card),
+        decoration: Night.card(p, 14),
         child: Stack(children: [
           if (sel) Positioned.fill(child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(14),
               gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [p.a.withOpacity(.18), p.b.withOpacity(.11)]))))
@@ -561,9 +563,15 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
       case VpnStatus.error: meta = st.error ?? '';
     }
     final on = st.status == VpnStatus.connected, busy = st.status == VpnStatus.connecting;
+    // AnajakVPN theme: glossy button, red = off, amber = connecting, green = on
+    final night = Night.on(p), m = Night.mood(st.status);
+    final glow = night ? Night.orb1[m] : on ? Palette.ok : p.a;
+    final face = night ? LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Night.orb1[m], Night.orb2[m]])
+        : on ? const LinearGradient(colors: [Palette.ok, Palette.ok2]) : p.grad;
+    final ink = night || on ? Colors.white : p.onGrad;
     return Container(
       padding: EdgeInsets.fromLTRB(18, 12, 14, MediaQuery.of(c).padding.bottom + 12),
-      decoration: BoxDecoration(color: p.card, borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+      decoration: night ? Night.sheet(const BorderRadius.vertical(top: Radius.circular(26))) : BoxDecoration(color: p.card, borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
           boxShadow: const [BoxShadow(color: Color(0x22000000), blurRadius: 20, offset: Offset(0, -4))]),
       child: Row(children: [
         Expanded(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -580,11 +588,12 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
           final popScale = 0.9 + 0.1 * Curves.easeOutBack.transform(pop.value);   // quick overshoot pop on state change
           final dx = shake.isAnimating ? math.sin(shake.value * math.pi * 6) * 14 * (1 - shake.value) : 0.0;
           return SizedBox(width: 74, height: 74, child: Stack(alignment: Alignment.center, clipBehavior: Clip.none, children: [
-            Container(width: 60 * ringScale, height: 60 * ringScale, decoration: BoxDecoration(shape: BoxShape.circle, color: (on ? Palette.ok : p.a).withOpacity(ringA))),
-            Transform.translate(offset: Offset(dx, 0), child: Transform.scale(scale: popScale, child: AnimatedOpacity(duration: const Duration(milliseconds: 200), opacity: busy ? .6 : 1,
-              child: Container(width: 60, height: 60, decoration: BoxDecoration(shape: BoxShape.circle, gradient: on ? const LinearGradient(colors: [Palette.ok, Palette.ok2]) : p.grad,
-                  boxShadow: [BoxShadow(color: (on ? Palette.ok : p.a).withOpacity(.45), blurRadius: 16, offset: const Offset(0, 6))]),
-                child: busy ? Padding(padding: const EdgeInsets.all(18), child: CircularProgressIndicator(strokeWidth: 3, color: p.onGrad)) : Icon(Icons.power_settings_new_rounded, color: on ? Colors.white : p.onGrad, size: 30))))),
+            Container(width: 60 * ringScale, height: 60 * ringScale, decoration: BoxDecoration(shape: BoxShape.circle, color: glow.withOpacity(ringA))),
+            Transform.translate(offset: Offset(dx, 0), child: Transform.scale(scale: popScale, child: AnimatedOpacity(duration: const Duration(milliseconds: 200), opacity: busy && !night ? .6 : 1,
+              child: Container(width: 60, height: 60, decoration: BoxDecoration(shape: BoxShape.circle, gradient: face,
+                  boxShadow: [BoxShadow(color: glow.withOpacity(.45), blurRadius: 16, offset: const Offset(0, 6))]),
+                child: CustomPaint(painter: night ? const OrbShine() : null,
+                    child: Center(child: busy ? SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 3, color: ink)) : Icon(Icons.power_settings_new_rounded, color: ink, size: 30))))))),
           ]));
         })),
       ]),
@@ -595,9 +604,9 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
     final p = c.pal;
     Widget section(String t) => Padding(padding: const EdgeInsets.fromLTRB(16, 18, 16, 6), child: Text(L.t(t).toUpperCase(), style: TextStyle(color: p.mut, fontSize: 11, letterSpacing: L.isKm ? 0 : .9)));
     Widget item(IconData i, String t, VoidCallback f) => InkWell(borderRadius: BorderRadius.circular(14), onTap: () { Navigator.pop(c); f(); },
-        child: Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13), child: Row(children: [Icon(i, color: p.a, size: 22), const SizedBox(width: 14), Expanded(child: Text(L.t(t), style: TextStyle(color: p.tx, fontSize: 15)))])));
+        child: Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13), child: Row(children: [_menuIcon(p, i), const SizedBox(width: 14), Expanded(child: Text(L.t(t), style: TextStyle(color: p.tx, fontSize: 15)))])));
     return Drawer(backgroundColor: p.card, shape: const RoundedRectangleBorder(borderRadius: BorderRadius.horizontal(right: Radius.circular(26))),
-      child: SafeArea(child: ListView(padding: const EdgeInsets.symmetric(horizontal: 8), children: _stagger([
+      child: Ink(decoration: Night.on(p) ? Night.sheet(const BorderRadius.horizontal(right: Radius.circular(26))) : null, child: SafeArea(child: ListView(padding: const EdgeInsets.symmetric(horizontal: 8), children: _stagger([
         Padding(padding: const EdgeInsets.fromLTRB(16, 18, 16, 4), child: Row(children: [
           _logo(46, radius: 14, shadow: true),
           const SizedBox(width: 12),
@@ -614,7 +623,14 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
         item(Icons.tune, 'Settings', () => showSheet(context, (_) => SettingsSheet(st, () => toast('Saved · reconnect to apply')))),
         item(Icons.info_outline, 'About', () => showSheet(context, (_) => const AboutSheet())),
         LangRow(onTap: () { Navigator.pop(c); showSheet(context, (_) => LanguageSheet(st.setLang)); }),
-      ]))));
+      ])))));
+  }
+
+  /// AnajakVPN theme: every menu entry has a tile in its own colour.
+  Widget _menuIcon(Palette p, IconData i) {
+    final col = Night.icon(p, i);
+    if (!Night.on(p)) return Icon(i, color: col, size: 22);
+    return Container(width: 34, height: 34, decoration: BoxDecoration(color: col.withOpacity(.18), borderRadius: BorderRadius.circular(10)), child: Icon(i, color: col, size: 19));
   }
 
   /// Drawer rows drop in one after another from the upper left (Android waterfall: 100 ms delay, 40 ms step, 430 ms).

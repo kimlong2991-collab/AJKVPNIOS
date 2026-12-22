@@ -308,8 +308,8 @@ class _ThemeSheetState extends State<ThemeSheet> {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       sheetTitle(c, 'Theme'),
       const SizedBox(height: 8),
-      // ---- holiday themes: 2 per row, with a picture of their scene
-      _head(p, 'Holiday themes'),
+      // ---- special and holiday themes: 2 per row, with a picture of their scene
+      _head(p, 'Special themes'),
       const SizedBox(height: 10),
       GridView.count(crossAxisCount: 2, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(), mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 1.2, children: [
         for (final t in holidayThemes) GestureDetector(onTap: () { widget.onPick(t.id); Navigator.pop(c); }, child: Column(children: [

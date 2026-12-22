@@ -1,7 +1,7 @@
 name: ajkvpn
 description: AJKVPN for iOS (Flutter UI + Go VPN core in a packet tunnel). Transports WS, XHTTP, AJKDNS, AJKDNS2, SOCKS5.
 publish_to: 'none'
-version: 1.4.23+29
+version: 1.4.24+30
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -25,3 +25,15 @@ flutter:
     - assets/logo.png
     - assets/logo_anim/
     - assets/flags/
+  # AnajakVPN theme only: Dangrek, Khmer + Latin, SIL Open Font License (assets/fonts/anajak-OFL.txt). One weight; it is
+  # listed for the bold ones too so that iOS does not thicken it.
+  fonts:
+    - family: Dangrek
+      fonts:
+        - asset: assets/fonts/anajak.ttf
+        - asset: assets/fonts/anajak.ttf
+          weight: 600
+        - asset: assets/fonts/anajak.ttf
+          weight: 700
+        - asset: assets/fonts/anajak.ttf
+          weight: 800

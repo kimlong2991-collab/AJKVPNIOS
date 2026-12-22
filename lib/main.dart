@@ -6,6 +6,7 @@ import 'store.dart';
 import 'theme.dart';
 import 'wallpaper.dart';
 import 'ui/home.dart';
+import 'ui/night.dart';
 import 'ui/ui_scale.dart';
 
 void main() {
@@ -103,7 +104,7 @@ class _AjkAppState extends State<AjkApp> with SingleTickerProviderStateMixin {
           SystemChrome.setSystemUIOverlayStyle(p.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark);
           return PaletteScope(p: p, child: MaterialApp(
             debugShowCheckedModeBanner: false, title: 'AJKVPN',
-            theme: ThemeData(brightness: p.dark ? Brightness.dark : Brightness.light, scaffoldBackgroundColor: wall != null ? Colors.transparent : p.bg, useMaterial3: true,
+            theme: ThemeData(fontFamily: Night.font(p), brightness: p.dark ? Brightness.dark : Brightness.light, scaffoldBackgroundColor: wall != null ? Colors.transparent : p.bg, useMaterial3: true,
                 colorScheme: ColorScheme.fromSeed(seedColor: p.a, brightness: p.dark ? Brightness.dark : Brightness.light)),
             // same compact size on every iPhone; the wallpaper with the dim layer behind everything
             builder: (_, child) => wall == null ? UiScale(child: child!) : Stack(fit: StackFit.expand, children: [

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../l10n.dart';
 import '../theme.dart';
 import 'flag_text.dart';
+import 'night.dart';
 import 'ui_scale.dart';
 
 /// Pill toast (with optional action) shown above the footer.
@@ -126,7 +127,7 @@ class RowCard extends StatelessWidget {
   final Widget child; final EdgeInsets margin; final VoidCallback? onTap;
   const RowCard({super.key, required this.child, this.margin = const EdgeInsets.only(top: 10), this.onTap});
   @override
-  Widget build(BuildContext c) => Container(margin: margin, decoration: BoxDecoration(color: c.pal.card2, borderRadius: BorderRadius.circular(16)),
+  Widget build(BuildContext c) => Container(margin: margin, decoration: BoxDecoration(color: c.pal.card2, borderRadius: BorderRadius.circular(16), border: Night.on(c.pal) ? Border.all(color: Night.line) : null),
       child: Material(color: Colors.transparent, child: InkWell(borderRadius: BorderRadius.circular(16), onTap: onTap,
           child: Padding(padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12), child: child))));
 }
@@ -166,10 +167,11 @@ class GradButton extends StatelessWidget {
 
 /// Themed bottom sheet.
 Future<T?> showSheet<T>(BuildContext c, WidgetBuilder b) {
-  final p = c.pal;
-  return showModalBottomSheet<T>(context: c, isScrollControlled: true, backgroundColor: p.card, useSafeArea: true,
+  final p = c.pal, night = Night.on(p);
+  return showModalBottomSheet<T>(context: c, isScrollControlled: true, backgroundColor: night ? Colors.transparent : p.card, elevation: night ? 0 : null, useSafeArea: true,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(26))),
-      builder: (ctx) => PaletteScope(p: p, child: Padding(
+      builder: (ctx) => PaletteScope(p: p, child: Container(
+          decoration: night ? Night.sheet(const BorderRadius.vertical(top: Radius.circular(26))) : null,
           padding: EdgeInsets.fromLTRB(18, 14, 18, MediaQuery.of(ctx).viewInsets.bottom + 22),
           child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
             Center(child: Container(width: 38, height: 4, margin: const EdgeInsets.only(bottom: 14), decoration: BoxDecoration(color: p.mut.withOpacity(.35), borderRadius: BorderRadius.circular(2)))),

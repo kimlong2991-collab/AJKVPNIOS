@@ -11,7 +11,9 @@ class HolidayBackdrop extends StatelessWidget {
   final Palette p; final bool effects;
   /// Height of the footer (the scene stands on it) and of the status bar.
   final double footer, top;
-  const HolidayBackdrop({super.key, required this.p, required this.effects, required this.footer, required this.top});
+  /// AnajakVPN theme: 0 = off, 1 = connecting (the stars fly), 2 = on.
+  final int mood;
+  const HolidayBackdrop({super.key, required this.p, required this.effects, required this.footer, required this.top, this.mood = 0});
 
   @override
   Widget build(BuildContext context) {
@@ -23,14 +25,14 @@ class HolidayBackdrop extends StatelessWidget {
           : TweenAnimationBuilder<double>(
               key: ValueKey(kind), tween: Tween(begin: 0, end: 1), duration: const Duration(milliseconds: 450), curve: Curves.easeOut,
               builder: (_, v, child) => Opacity(opacity: v, child: child),
-              child: _Scene(kind: kind, effects: effects, footer: footer, top: top)),
+              child: _Scene(kind: kind, effects: effects, footer: footer, top: top, mood: mood)),
     );
   }
 }
 
 class _Scene extends StatefulWidget {
-  final Holiday kind; final bool effects; final double footer, top;
-  const _Scene({required this.kind, required this.effects, required this.footer, required this.top});
+  final Holiday kind; final bool effects; final double footer, top; final int mood;
+  const _Scene({required this.kind, required this.effects, required this.footer, required this.top, required this.mood});
   @override
   State<_Scene> createState() => _SceneState();
 }
@@ -77,9 +79,12 @@ class _SceneState extends State<_Scene> with SingleTickerProviderStateMixin, Wid
 
   // its own layer: a new frame of the scene never repaints the list and the cards
   @override
-  Widget build(BuildContext context) => IgnorePointer(child: ExcludeSemantics(child: RepaintBoundary(child: CustomPaint(
+  Widget build(BuildContext context) {
+    _art.mood = widget.mood;
+    return IgnorePointer(child: ExcludeSemantics(child: RepaintBoundary(child: CustomPaint(
       size: Size.infinite,
       painter: _ScenePainter(_art, _time, MediaQuery.of(context).devicePixelRatio, widget.footer, widget.top, !Wallpaper.has, _moving)))));
+  }
 }
 
 class _ScenePainter extends CustomPainter {
@@ -117,7 +122,7 @@ class _HolidayThumbState extends State<HolidayThumb> {
     final art = HolidayArt(widget.kind);
     final w = s.width / _scale, h = s.height / _scale;
     art.size(w, h, dpr * _scale);
-    final out = art.shot(w, h, (cv) => art.draw(cv, 0, h, 5.2, true, true));
+    final out = art.shot(w, h, (cv) => widget.kind == Holiday.night ? art.nightThumb(cv) : art.draw(cv, 0, h, 5.2, true, true));
     art.free();
     return out;
   }

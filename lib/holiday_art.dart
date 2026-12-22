@@ -7,7 +7,8 @@ import 'package:flutter/painting.dart';
 ///
 /// The scene and the garland never change, so they are drawn once into two images; a frame only draws those and the moving
 /// things. Every position is worked out from the time alone, so there is no state to update.
-enum Holiday { christmas, newYear, chinese, khmer }
+/// [night] is the backdrop of the AnajakVPN theme: only stars.
+enum Holiday { christmas, newYear, chinese, khmer, water, night }
 
 /// The scene that belongs to a theme id, or null for an ordinary colour theme.
 Holiday? holidayOf(String themeId) => switch (themeId) {
@@ -15,6 +16,8 @@ Holiday? holidayOf(String themeId) => switch (themeId) {
       'newyear' => Holiday.newYear,
       'chinese' => Holiday.chinese,
       'khmer' => Holiday.khmer,
+      'waterfest' => Holiday.water,
+      'anajak' => Holiday.night,
       _ => null,
     };
 
@@ -32,6 +35,7 @@ Color _fade(Color c, double a) => c.withOpacity(a.clamp(0.0, 1.0));
 const List<Color> _lights = [Color(0xFFFF5A6E), Color(0xFFFFD36B), Color(0xFF58C79A), Color(0xFF7CC8F2)];
 const List<Color> _flags = [Color(0xFF1F4FA8), Color(0xFFD8323C), Color(0xFFF3A81C), Color(0xFF2E9A6B)];
 const List<Color> _burst = [Color(0xFFFFD36B), Color(0xFFFF7AB8), Color(0xFF7CC8F2), Color(0xFF9BE07A), Color(0xFFFF9A5A), Color(0xFFB79CFF)];
+const List<Color> _paper = [Color(0xFFFF8A5C), Color(0xFF4FD2E8), Color(0xFFFFC857), Color(0xFFF07CB0)];
 const Color _white = Color(0xFFFFFFFF);
 const Color _gold = Color(0xFFF3BE55);
 
@@ -49,6 +53,7 @@ class HolidayArt {
   ui.Image? scene;
   ui.Image? top;
   final List<ui.Image> sprites = [];
+  final List<ui.Image> boats = [];
   final Paint f = Paint();
   final Paint s = Paint();
   final Paint img = Paint();
@@ -56,7 +61,7 @@ class HolidayArt {
   /// Makes the images for this screen width; the height can change freely.
   void size(double nw, double nh, double nd) {
     h = nh;
-    if (nw == w && nd == dpr && scene != null) return;
+    if (nw == w && nd == dpr && (scene != null || kind == Holiday.night)) return;
     w = nw;
     dpr = nd;
     s.style = PaintingStyle.stroke;
@@ -64,6 +69,7 @@ class HolidayArt {
     s.strokeJoin = StrokeJoin.round;
     img.filterQuality = FilterQuality.medium;
     free();
+    if (kind == Holiday.night) return; // nothing to prepare
     scene = shot(w, sceneH, drawScene);
     top = shot(w, topH, drawTop);
     makeSprites();
@@ -78,6 +84,10 @@ class HolidayArt {
       x.dispose();
     }
     sprites.clear();
+    for (final x in boats) {
+      x.dispose();
+    }
+    boats.clear();
   }
 
   ui.Image shot(double wd, double ht, void Function(Canvas) paint) {
@@ -95,6 +105,7 @@ class HolidayArt {
     if (kind == Holiday.christmas) return const [Color(0xFF071521), Color(0xFF0E2A3A), Color(0xFF1D4759)];
     if (kind == Holiday.newYear) return const [Color(0xFF070818), Color(0xFF12143A), Color(0xFF3A2560)];
     if (kind == Holiday.chinese) return const [Color(0xFF2A060C), Color(0xFF4A0C15), Color(0xFF7D1A1C)];
+    if (kind == Holiday.water) return const [Color(0xFF04101F), Color(0xFF08274A), Color(0xFF1B5A86)];
     return const [Color(0xFFFFF3D2), Color(0xFFFFEBC2), Color(0xFFFFD79A)];
   }
 
@@ -102,12 +113,17 @@ class HolidayArt {
     if (kind == Holiday.christmas) return const Color(0xFFE3F0F4);
     if (kind == Holiday.newYear) return const Color(0xFF33265F);
     if (kind == Holiday.chinese) return const Color(0xFF8C1A1E);
+    if (kind == Holiday.water) return const Color(0xFF0A3558);
     return const Color(0xFF3F9FB0);
   }
 
   /// One frame. [topPad] = height of the status bar, [ground] = where the scene stands (top of the footer), [t] = seconds,
   /// [backdrop] = false over a wallpaper: only the garland and the moving things are drawn then.
   void draw(Canvas cv, double topPad, double ground, double t, bool backdrop, bool moving) {
+    if (kind == Holiday.night) {
+      night(cv, t, backdrop);
+      return;
+    }
     final ui.Image? sc = scene;
     final ui.Image? tp = top;
     if (sc == null || tp == null) return;
@@ -132,7 +148,9 @@ class HolidayArt {
         fall(cv, t, 14);
       }
       if (kind == Holiday.khmer) fall(cv, t, 22);
+      if (kind == Holiday.water) fireworks(cv, t, ground - 40);
     }
+    if (backdrop && kind == Holiday.water) river(cv, moving ? t : 4, ground - sceneH);
     picture(cv, tp, topPad - lift, topH);
     cv.save();
     cv.translate(0, topPad - lift);
@@ -220,6 +238,7 @@ class HolidayArt {
     if (kind == Holiday.newYear) city(cv);
     if (kind == Holiday.chinese) pagoda(cv);
     if (kind == Holiday.khmer) angkor(cv);
+    if (kind == Holiday.water) palace(cv);
   }
 
   void pine(Canvas cv, double x, double y, double ht, Color color, bool snowy) {
@@ -655,6 +674,7 @@ class HolidayArt {
     if (kind == Holiday.newYear) rope = const Color(0xFF6A5FA8);
     if (kind == Holiday.chinese) rope = const Color(0xFFD9A441);
     if (kind == Holiday.khmer) rope = const Color(0xFFB9803A);
+    if (kind == Holiday.water) rope = const Color(0xFF2F6E9C);
     stroke(cv, rope, 1.3, (Path p) {
       p.moveTo(0, 3);
       for (int i = 0; i < n; i++) {
@@ -695,6 +715,14 @@ class HolidayArt {
           p.lineTo(0, 11);
         });
       }
+      if (kind == Holiday.water) {
+        if (i % 3 == 1) {
+          f.color = const Color(0xFFFFE6A6);
+          dot(cv, 0, 3, 2.2);
+        } else {
+          paper(cv, _paper[i % 4]);
+        }
+      }
       cv.restore();
     }
   }
@@ -723,6 +751,13 @@ class HolidayArt {
   // ---------------------------------------------------------------- moving things (every frame)
   /// Small pictures, 24 x 24 points each: the first one is what falls most, see [fall], [snow] and [lanterns].
   void makeSprites() {
+    if (kind == Holiday.water) {
+      add((Canvas cv) {
+        disc(cv, 0, 0, 12, const [_white, Color(0xF2FFFFFF), Color(0x00FFFFFF)], const [0.0, 0.35, 1.0]);
+      });
+      boats.add(boat(false));
+      boats.add(boat(true));
+    }
     if (kind == Holiday.christmas) {
       add((Canvas cv) {
         disc(cv, 0, 0, 12, const [_white, Color(0xF2FFFFFF), Color(0x00FFFFFF)], const [0.0, 0.35, 1.0]);
@@ -808,6 +843,18 @@ class HolidayArt {
       f.color = _fade(_white, .22 + .5 * math.sin(t * (.4 + _rnd(i, 3)) + i).abs());
       dot(cv, _rnd(i, 1) * w, _rnd(i, 2) * math.max(80.0, ground - 120), .6 + _rnd(i, 4) * .8);
     }
+    if (kind == Holiday.water) {
+      // the festival is always at full moon
+      final double mx = w * .76;
+      final double my = math.max(52.0, ground - 262);
+      sprite(cv, 0, mx, my, 170, 0, .3);
+      f.color = const Color(0xFFFFF3CF);
+      dot(cv, mx, my, 27);
+      f.color = const Color(0x22B99B5A);
+      dot(cv, mx - 8, my - 6, 6);
+      dot(cv, mx + 9, my + 6, 8);
+      dot(cv, mx - 4, my + 12, 4);
+    }
     if (kind == Holiday.christmas) {
       sprite(cv, 0, w - 62, ground - 236, 130, 0, .2);
       f.color = const Color(0xFFFBEFC6);
@@ -852,7 +899,8 @@ class HolidayArt {
   }
 
   void fireworks(Canvas cv, double t, double ground) {
-    for (int slot = 0; slot < 4; slot++) {
+    final int slots = kind == Holiday.water ? 2 : 4;
+    for (int slot = 0; slot < slots; slot++) {
       final double q = t / (3.4 + slot * .37) + slot * .27;
       final int shotNo = q.floor() * 7 + slot;
       final double k = q - q.floorToDouble();
@@ -906,14 +954,318 @@ class HolidayArt {
 
   /// The bulbs of the garland glow one after the other.
   void twinkle(Canvas cv, double t) {
-    if (kind != Holiday.christmas && kind != Holiday.newYear) return;
+    if (kind != Holiday.christmas && kind != Holiday.newYear && kind != Holiday.water) return;
     final int n = swags();
     final double seg = w / n;
     for (int i = 0; i < n * 3; i++) {
       final double q = (i % 3 + .5) / 3;
       final double a = .5 + .5 * math.sin(t * 2 + i * 1.9);
-      f.color = _fade(kind == Holiday.christmas ? _lights[i % 4] : const Color(0xFFFFD36B), .34 * a);
+      Color bulb = const Color(0xFFFFD36B);
+      if (kind == Holiday.christmas) bulb = _lights[i % 4];
+      if (kind == Holiday.water && i % 3 != 1) bulb = _paper[i % 4];
+      f.color = _fade(bulb, .34 * a);
       dot(cv, ((i / 3).floor() + q) * seg, ropeY(q) + 6, 9);
     }
+  }
+
+  // ---------------------------------------------------------------- Water Festival: Royal Palace, racing boats, floating lights
+  /// Round paper lantern of the garland.
+  void paper(Canvas cv, Color color) {
+    f.color = color;
+    oval(cv, 0, 6.5, 5, 5.6);
+    f.color = const Color(0x66FFFFFF);
+    oval(cv, -1.4, 5, 1.4, 2.6);
+    f.color = const Color(0xFFFFD98A);
+    box(cv, -2.2, .2, 2.2, 1.6, .6);
+    box(cv, -2.2, 11.4, 2.2, 12.8, .6);
+  }
+
+  /// One roof of the palace: steep, in layers, with turned-up golden ends.
+  void gable(Canvas cv, double x, double y, double half, double ht) {
+    shape(cv, const Color(0xFFC9791F), (Path p) {
+      p.moveTo(x - half - 5, y);
+      p.quadraticBezierTo(x - half * .42, y - ht * .28, x, y - ht);
+      p.quadraticBezierTo(x + half * .42, y - ht * .28, x + half + 5, y);
+    });
+    shape(cv, const Color(0xFFE9A93A), (Path p) {
+      p.moveTo(x - half * .66, y - 1);
+      p.quadraticBezierTo(x - half * .28, y - ht * .3, x, y - ht * .84);
+      p.quadraticBezierTo(x + half * .28, y - ht * .3, x + half * .66, y - 1);
+    });
+    shape(cv, const Color(0xFF1F6B57), (Path p) {
+      p.moveTo(x - half * .4, y - 1);
+      p.quadraticBezierTo(x - half * .16, y - ht * .26, x, y - ht * .6);
+      p.quadraticBezierTo(x + half * .16, y - ht * .26, x + half * .4, y - 1);
+    });
+    stroke(cv, const Color(0xFFFFDE8C), 1.2, (Path p) {
+      p.moveTo(x - half - 8, y - 6);
+      p.quadraticBezierTo(x - half - 5, y, x - half - 1, y - 1);
+      p.quadraticBezierTo(x - half * .4, y - ht * .3, x, y - ht);
+      p.quadraticBezierTo(x + half * .4, y - ht * .3, x + half + 1, y - 1);
+      p.quadraticBezierTo(x + half + 5, y, x + half + 8, y - 6);
+      p.moveTo(x, y - ht);
+      p.quadraticBezierTo(x + 1, y - ht - 4, x - 2, y - ht - 7);
+    });
+  }
+
+  /// Golden spire: rings that get smaller, then a needle.
+  void spire(Canvas cv, double x, double y, double half, double ht) {
+    f.color = const Color(0xFFE9A93A);
+    for (int i = 0; i < 5; i++) {
+      final double k = 1 - i * .19;
+      box(cv, x - half * k, y - ht * (.09 * (i + 1)), x + half * k, y - ht * .09 * i, 1);
+    }
+    shape(cv, const Color(0xFFFFD36B), (Path p) {
+      p.moveTo(x - half * .24, y - ht * .44);
+      p.quadraticBezierTo(x - .8, y - ht * .6, x, y - ht);
+      p.quadraticBezierTo(x + .8, y - ht * .6, x + half * .24, y - ht * .44);
+    });
+  }
+
+  void hall(Canvas cv, double x, double base, double half, double ht, int doors) {
+    f.color = const Color(0xFFF7DFA8);
+    box(cv, x - half, base - ht, x + half, base, 0);
+    f.color = const Color(0xFFD9A85A);
+    box(cv, x - half - 3, base - 3, x + half + 3, base + 1, 0);
+    box(cv, x - half - 2, base - ht, x + half + 2, base - ht + 2, 0);
+    final double step = half * 2 / doors;
+    for (int i = 0; i < doors; i++) {
+      f.color = const Color(0xFFFF9E3D);
+      box(cv, x - half + step * (i + .24), base - ht * .68, x - half + step * (i + .76), base - 3, 2);
+      f.color = const Color(0xFFFFE9A8);
+      box(cv, x - half + step * (i + .38), base - ht * .5, x - half + step * (i + .62), base - 3, 1);
+    }
+  }
+
+  void royal(Canvas cv) {
+    // side halls, then the throne hall with the great spire
+    for (int d = -1; d < 2; d += 2) {
+      final double x = 200 + d * 118.0;
+      hall(cv, x, 142, 36, 17, 6);
+      gable(cv, x, 126, 38, 22);
+      gable(cv, x, 116, 22, 17);
+      spire(cv, x, 101, 4.5, 26);
+    }
+    hall(cv, 200, 142, 62, 24, 9);
+    gable(cv, 200, 119, 66, 28);
+    gable(cv, 200, 106, 46, 25);
+    gable(cv, 200, 92, 28, 21);
+    spire(cv, 200, 76, 9, 60);
+    // the long wall
+    f.color = const Color(0xFFF2C871);
+    box(cv, -10, 140, 410, 150, 0);
+    f.color = const Color(0xFFB9702F);
+    box(cv, -10, 139, 410, 141, 0);
+    f.color = const Color(0xFFFFE9A8);
+    double x = -6;
+    while (x < 410) {
+      box(cv, x, 143, x + 5, 150, 2);
+      x += 13;
+    }
+  }
+
+  void palace(Canvas cv) {
+    land(cv, const Color(0xFF0E3355), 122, 7, 80);
+    tiles(cv, () {
+      disc(cv, 200, 128, 124, const [Color(0x66FFB648), Color(0x00FFB648)], const [0.0, 1.0]);
+      royal(cv);
+      nightPalm(cv, 12, 150, 52);
+      nightPalm(cv, 40, 150, 64);
+      nightPalm(cv, 360, 150, 52);
+      nightPalm(cv, 388, 150, 64);
+    });
+    f.color = const Color(0xFF1A3E5C); // quay
+    box(cv, 0, 149, w, 155, 0);
+    f.shader = ui.Gradient.linear(const Offset(0, 155), const Offset(0, sceneH), const [Color(0xFF10507C), Color(0xFF0A3558)]);
+    f.color = _white;
+    box(cv, 0, 155, w, sceneH, 0);
+    f.shader = null;
+    // the palace lights in the water
+    tiles(cv, () {
+      for (int i = 0; i < 46; i++) {
+        final double near = 1 - (i - 23).abs() / 23;
+        f.color = _fade(const Color(0xFFFFC45A), .12 + near * .4 * _rnd(i, 3));
+        final double y = 158 + _rnd(i, 5) * 44;
+        final double x = i * 8.7 + _rnd(i, 4) * 8;
+        box(cv, x, y, x + 6 + _rnd(i, 6) * 16, y + 1.4, .7);
+      }
+    });
+    final int lamps = (w / 22).floor() + 1;
+    for (int i = 0; i < lamps; i++) {
+      final double x = i * 22.0 + 4;
+      s.color = const Color(0xFF0B2239);
+      s.strokeWidth = 1;
+      line(cv, x, 154, x, 145);
+      f.color = const Color(0x55FFD983);
+      dot(cv, x, 144, 4);
+      f.color = const Color(0xFFFFF0C2);
+      dot(cv, x, 144, 1.5);
+    }
+  }
+
+  void nightPalm(Canvas cv, double x, double y, double ht) {
+    stroke(cv, const Color(0xFF0B2A3C), 2.6, (Path p) {
+      p.moveTo(x, y);
+      p.quadraticBezierTo(x + 3, y - ht * .5, x, y - ht);
+    });
+    final double leaf = ht * .34;
+    for (int i = 0; i < 11; i++) {
+      final double a = -math.pi * (1.15 - i / 10 * 1.3);
+      final double ca = math.cos(a);
+      final double sa = math.sin(a);
+      final double ex = x + ca * leaf;
+      final double ey = y - ht + sa * leaf;
+      shape(cv, i % 2 == 0 ? const Color(0xFF14505A) : const Color(0xFF0F3F4C), (Path p) {
+        p.moveTo(x, y - ht);
+        p.lineTo(ex + sa * 4, ey - ca * 4);
+        p.lineTo(ex + ca * 4, ey + sa * 4);
+        p.lineTo(ex - sa * 4, ey + ca * 4);
+      });
+    }
+  }
+
+  /// A long racing boat with its crew, heading right; [back] = the paddles are at the end of the stroke.
+  ui.Image boat(bool back) {
+    return shot(170, 34, (Canvas cv) {
+      final double lean = back ? -1.6 : 3.4;
+      for (int i = 0; i < 13; i++) {
+        final double x = 24 + i * 9.2;
+        stroke(cv, const Color(0xFFE9C07A), 1.3, (Path p) {
+          p.moveTo(x + lean * .6, 15);
+          p.lineTo(x + lean * 2 + 1, 29);
+        });
+        stroke(cv, i % 2 == 0 ? const Color(0xFFE23B3B) : _white, 4, (Path p) {
+          p.moveTo(x, 21);
+          p.lineTo(x + lean, 14);
+        });
+        f.color = const Color(0xFFB9794A);
+        dot(cv, x + lean * 1.3, 9.6, 2.5);
+        f.color = const Color(0xFFFFD36B);
+        box(cv, x + lean * 1.3 - 2.5, 7, x + lean * 1.3 + 2.5, 8.6, .6);
+      }
+      shape(cv, const Color(0xFF8E1F1F), (Path p) {
+        p.moveTo(3, 9);
+        p.quadraticBezierTo(12, 21, 30, 21);
+        p.lineTo(142, 21);
+        p.quadraticBezierTo(158, 20, 167, 6);
+        p.quadraticBezierTo(163, 28, 140, 28.5);
+        p.lineTo(28, 28.5);
+        p.quadraticBezierTo(8, 27, 3, 9);
+      });
+      stroke(cv, const Color(0xFFFFCB62), 1.4, (Path p) {
+        p.moveTo(5, 13);
+        p.quadraticBezierTo(14, 23, 30, 23.4);
+        p.lineTo(141, 23.4);
+        p.quadraticBezierTo(157, 22, 165, 11);
+      });
+      f.color = _white; // the eye every boat has
+      dot(cv, 157, 20, 1.9);
+      f.color = const Color(0xFF1A1A1A);
+      dot(cv, 157.5, 20, 1);
+      f.color = const Color(0xFFFFCB62);
+      for (int i = 0; i < 9; i++) {
+        dot(cv, 36 + i * 12.0, 26, .9);
+      }
+    });
+  }
+
+  /// The river: lotus floats with a candle drift to the left, two crews race to the right. [y0] = top edge of the scene.
+  void river(Canvas cv, double t, double y0) {
+    final int floats = math.max(7, (w / 52).floor());
+    for (int i = 0; i < floats; i++) {
+      final double z = _rnd(i, 11);
+      final double x = w + 20 - _wrap(_rnd(i, 12) * (w + 40) + t * (5 + z * 5), w + 40);
+      final double y = y0 + 163 + z * 36 + math.sin(t * 1.3 + i) * 1.1;
+      final double k = .55 + z * .5;
+      f.color = _fade(const Color(0xFFFFB648), .2 + .07 * math.sin(t * 6 + i * 2));
+      dot(cv, x, y - 5 * k, 11 * k);
+      f.color = _fade(const Color(0xFFFFC45A), .35);
+      box(cv, x - 5 * k, y + 5 * k, x + 5 * k, y + 6.4 * k, .6);
+      for (int q = -2; q < 3; q++) {
+        cv.save();
+        cv.translate(x, y + 3 * k);
+        cv.rotate(q * .593);
+        f.color = q % 2 == 0 ? const Color(0xFFF394B7) : const Color(0xFFE9729F);
+        oval(cv, 0, -5 * k, 2.4 * k, 5.4 * k);
+        cv.restore();
+      }
+      f.color = const Color(0xFFFFF0C2);
+      oval(cv, x, y - 8.5 * k, 1.3 * k, (2.6 + .5 * math.sin(t * 9 + i)) * k);
+    }
+    if (boats.length < 2) return;
+    for (int i = 0; i < 2; i++) {
+      final double speed = i == 0 ? 26 : 30;
+      final double span = w + 260;
+      final double x = _wrap(t * speed + i * span * .46 + w * .25, span) - 200 + math.sin(t * 2.6 + i) * 3;
+      final double y = y0 + (i == 0 ? 146 : 171) + math.sin(t * 2.2 + i * 2) * .9;
+      final ui.Image im = boats[math.sin(t * 5.2 + i * 1.3) > 0 ? 1 : 0];
+      f.color = const Color(0x44FFFFFF);
+      oval(cv, x + 82, y + 28.5, 74, 1.6);
+      f.color = const Color(0x66FFFFFF);
+      oval(cv, x + 158, y + 27.5, 9, 1.5);
+      img.color = _white;
+      cv.drawImageRect(im, Rect.fromLTRB(0, 0, im.width.toDouble(), im.height.toDouble()), Rect.fromLTRB(x, y, x + 170, y + 34), img);
+    }
+  }
+
+  // ---------------------------------------------------------------- AnajakVPN: black sky, stars that drift up
+  /// 0 = off, 1 = connecting, 2 = on: speed of the stars.
+  int mood = 0;
+  double travel = 0;
+  double lastT = 0;
+
+  void night(Canvas cv, double t, bool backdrop) {
+    final double dt = (t - lastT).clamp(0.0, 0.1).toDouble();
+    lastT = t;
+    travel += dt * (mood == 1 ? 6.0 : mood == 2 ? 1.6 : 1.0);
+    if (backdrop) {
+      f.color = const Color(0xFF050507);
+      box(cv, 0, 0, w, h, 0);
+    }
+    for (int i = 0; i < 60; i++) {
+      final double y = h - _wrap(_rnd(i, 2) * h + travel * (2 + _rnd(i, 5) * 9), h);
+      f.color = _fade(_white, .25 + .45 * math.sin(t * 1.2 + _rnd(i, 3) * 6.28).abs());
+      dot(cv, _rnd(i, 1) * w, y, .4 + _rnd(i, 4) * 1.4);
+    }
+  }
+
+  /// Picture for the theme picker: stars, two glass cards and the bottom bar with its red button.
+  void nightThumb(Canvas cv) {
+    night(cv, 3, true);
+    for (int i = 0; i < 3; i++) {
+      final double y = i < 2 ? h * (.12 + i * .26) : h * .7;
+      final double x = i < 2 ? w * .08 : -8;
+      final double y2 = i < 2 ? y + h * .21 : h + 40;
+      final Rect r = Rect.fromLTRB(x, y, w - x, y2);
+      final RRect rr = RRect.fromRectAndRadius(r, Radius.circular(i < 2 ? 9 : 22));
+      f.color = const Color(0xFF15171E);
+      cv.drawRRect(rr, f);
+      s.color = const Color(0x33FFFFFF);
+      s.strokeWidth = 1;
+      cv.drawRRect(rr, s);
+    }
+    final double x = w * .83;
+    final double y = h * .855;
+    final double q = h * .105;
+    f.shader = ui.Gradient.linear(Offset(x - q, y - q), Offset(x + q, y + q), const [Color(0xFFFF8A8A), Color(0xFFEF4444)]);
+    f.color = _white;
+    dot(cv, x, y, q);
+    f.shader = null;
+    stroke(cv, _white, q * .15, (Path p) {
+      for (int i = 0; i < 13; i++) {
+        final double a = -.96 + i / 12 * 5.06;
+        if (i == 0) {
+          p.moveTo(x + math.cos(a) * q * .4, y + q * .06 + math.sin(a) * q * .4);
+        } else {
+          p.lineTo(x + math.cos(a) * q * .4, y + q * .06 + math.sin(a) * q * .4);
+        }
+      }
+      p.moveTo(x, y - q * .5);
+      p.lineTo(x, y - q * .02);
+    });
+    f.color = const Color(0xFFFFD600);
+    box(cv, w * .08, h * .8, w * .42, h * .845, 4);
+    f.color = const Color(0x66FFFFFF);
+    box(cv, w * .08, h * .885, w * .3, h * .915, 3);
   }
 }
