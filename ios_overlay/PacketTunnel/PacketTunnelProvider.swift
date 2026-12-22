@@ -12,7 +12,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var running = false
     private var hevStarted = false              // hev-socks5-tunnel owns the utun device
     private let hevLock = NSLock()
-    static let hevMtu = 8500                     // hev's own default: ~6x fewer packets per MB than 1500
+    static let hevMtu = 1400                     // safe on every iPhone / carrier; 8500 never reached some devices (ping ok, 0 speed)
     private var monitor: NWPathMonitor?
     private var addrTimer: DispatchSourceTimer?
     private var lastIface = ""
