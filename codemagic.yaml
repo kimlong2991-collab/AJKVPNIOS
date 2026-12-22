@@ -54,6 +54,14 @@ workflows:
           sh tools/build_gocore.sh
           test -d Frameworks/Ajkcore.xcframework
 
+      # 3c. Build the packet engine hev-socks5-tunnel (HevSocks5Tunnel.xcframework), same as the GitHub workflow
+      - name: Build hev-socks5-tunnel
+        script: |
+          set -e
+          cd ios
+          sh tools/build_hev_ios.sh
+          test -d Frameworks/HevSocks5Tunnel.xcframework
+
       # 4. Resolve Flutter dependencies
       - name: Install Flutter dependencies
         script: |
@@ -70,6 +78,8 @@ workflows:
           cd ios
 
           ruby tools/setup_ios.rb            # adds PacketTunnel, links the Go core (safe to run again)
+
+          ruby tools/link_hev.rb             # hev-socks5-tunnel into PacketTunnel
 
           sh tools/patch_info_plist.sh
 
@@ -132,6 +142,13 @@ workflows:
           EXT="$APP/PlugIns/PacketTunnel.appex"
 
           test -d "$EXT"
+
+          # the packet engine is linked statically: without it the VPN connects but carries no traffic
+          if grep -aq "socks5 tunnel" "$EXT/PacketTunnel"; then
+            echo "hev-socks5-tunnel linked into PacketTunnel"
+          else
+            echo "ERROR: hev-socks5-tunnel not in PacketTunnel"; exit 1
+          fi
 
           echo "Main app:"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \

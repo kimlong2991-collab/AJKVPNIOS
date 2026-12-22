@@ -20,6 +20,9 @@ This was produced on Linux without Xcode / Swift / Flutter, so nothing here has 
   background, with iOS "Reduce Motion", or with the new "Moving effects" switch off.
 - Over an own wallpaper only the garland and the moving things are shown. `Palette.onGrad`: dark text on gold buttons.
 
+- Codemagic: `codemagic.yaml` now builds and links hev-socks5-tunnel like the GitHub workflow (fixes "Undefined symbol:
+  _hev_socks5_tunnel_main_from_str / _hev_socks5_tunnel_quit").
+
 ## 1.4.22 - wallpaper and Smart theme (like Android)
 - Theme > Wallpaper: "Choose image" opens the photo picker (no photo permission on iOS 14+); Swift turns the picture
   upright, scales it to the screen and keeps it as a JPEG in Application Support (`WallpaperPicker` in QrBridge.swift,
