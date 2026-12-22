@@ -1,7 +1,7 @@
 # AJKVPN for iOS (Flutter)
 
 Port of the Android client (`AJKVPN.zip`) to Flutter + a Network Extension whose VPN engine is written in **Go** (`gocore/`).
-UI, 13 themes, folders, subscriptions, settings, link format and the wire protocol match the Android app.
+UI, 17 themes (4 holiday themes), folders, subscriptions, settings, link format and the wire protocol match the Android app.
 
 **Transports:** WebSocket · XHTTP · gRPC · AJKDNS (TXT / DNSKEY, custom resolver) · AJKDNS2 (TXT / DNSKEY) · SOCKS5, security none / TLS,
 WS + HTTP proxy + payload. Locked links `ajk://L1.` and `ajk://L2.` (device key in the Keychain), congestion BBR/CUBIC request, DNS cache,
@@ -10,6 +10,15 @@ hourly subscription auto-update.
 ## Status: written, NOT compiled
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
+
+## 1.4.23 - holiday themes (like Android)
+- Theme > "Holiday themes": Christmas (snow, pines, cabin, lights), New Year (city, fireworks, the coming year in gold),
+  Chinese New Year (pagodas, lucky clouds, sky lanterns, plum flowers), Khmer New Year (Angkor Wat, lotus pond, sugar
+  palms, rumdul and champey flowers, flags). Each has its own colours and a living scene behind the main screen.
+- `lib/holiday_art.dart` draws everything in code (no image files; port of Android's HolidayArt.kt): scene and garland once
+  into images, only the moving things every frame. `lib/ui/holiday.dart` = backdrop + picker pictures. It stops in the
+  background, with iOS "Reduce Motion", or with the new "Moving effects" switch off.
+- Over an own wallpaper only the garland and the moving things are shown. `Palette.onGrad`: dark text on gold buttons.
 
 ## 1.4.22 - wallpaper and Smart theme (like Android)
 - Theme > Wallpaper: "Choose image" opens the photo picker (no photo permission on iOS 14+); Swift turns the picture

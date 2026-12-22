@@ -48,7 +48,7 @@ class LanguageSheet extends StatelessWidget {
                   _flag(flag, 30, 20, 4), const SizedBox(width: 14),
                   Expanded(child: Text(name, style: TextStyle(color: p.tx, fontSize: 14.5, fontWeight: code == L.lang ? FontWeight.bold : FontWeight.normal))),
                   if (code == L.lang) Container(width: 20, height: 20, decoration: BoxDecoration(shape: BoxShape.circle, gradient: p.grad),
-                      child: const Icon(Icons.check_rounded, size: 14, color: Colors.white)),
+                      child: Icon(Icons.check_rounded, size: 14, color: p.onGrad)),
                 ]))),
         ])),
     ]);

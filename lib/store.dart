@@ -108,6 +108,8 @@ class AppStore extends ChangeNotifier {
   /// Wallpaper dim (0 - 0.8) and the Smart theme made from the wallpaper (wallpaper.dart).
   double wallDim = Wallpaper.defaultDim;
   String smartSaved = '';
+  /// Snow, fireworks, lanterns and flowers of the holiday themes move (Theme > Moving effects).
+  bool holidayFx = true;
   String lang = L.en;
   static const defaultTheme = 'light';
   String deviceUuid = '', deviceName = '', devicePub = '', deviceOs = 'iOS', deviceOsVersion = '', deviceModel = '';
@@ -186,6 +188,7 @@ class AppStore extends ChangeNotifier {
     themeId = _p.getString('theme') ?? defaultTheme;
     wallDim = (_p.getDouble('wall_dim') ?? Wallpaper.defaultDim).clamp(0.0, 0.8);
     smartSaved = _p.getString('smart') ?? '';
+    holidayFx = _p.getBool('holiday_fx') ?? true;
     await Wallpaper.load();
     Wallpaper.dim = wallDim;
     smartTheme = Wallpaper.has ? Wallpaper.decode(smartSaved) : null;
@@ -224,7 +227,7 @@ class AppStore extends ChangeNotifier {
     if (currentGroup == null) { _p.remove('cur_group'); } else { _p.setString('cur_group', currentGroup!); }
     if (selectedId == null) { _p.remove('selected'); } else { _p.setString('selected', selectedId!); }
     _p.setString('dns1', dns1); _p.setString('dns2', dns2); _p.setBool('bypass_lan', bypassLan); _p.setInt('congestion', congestion);
-    _p.setBool('dns_cache', dnsCache); _p.setBool('include_all', includeAll); _p.setBool('include_local', includeLocal); _p.setBool('include_apns', includeApns); _p.setBool('dns_on', dnsOn); _p.setString('theme', themeId); _p.setString('lang', lang); _p.setDouble('wall_dim', wallDim); _p.setString('smart', smartSaved);
+    _p.setBool('dns_cache', dnsCache); _p.setBool('include_all', includeAll); _p.setBool('include_local', includeLocal); _p.setBool('include_apns', includeApns); _p.setBool('dns_on', dnsOn); _p.setString('theme', themeId); _p.setString('lang', lang); _p.setDouble('wall_dim', wallDim); _p.setString('smart', smartSaved); _p.setBool('holiday_fx', holidayFx);
     _p.setBool('mux', mux); _p.setInt('mux_sessions', muxSessions); _p.setBool('quic', quic); _p.setBool('warp', warp);
   }
 

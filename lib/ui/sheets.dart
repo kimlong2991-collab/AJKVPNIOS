@@ -7,6 +7,8 @@ import '../profile.dart';
 import '../store.dart';
 import '../theme.dart';
 import '../wallpaper.dart';
+import '../holiday_art.dart';
+import 'holiday.dart';
 import 'flag_text.dart';
 import 'ui_scale.dart';
 import 'widgets.dart';
@@ -297,6 +299,8 @@ class _ThemeSheetState extends State<ThemeSheet> {
     if (mounted) setState(() {});
   }
 
+  Widget _head(Palette p, String t) => Text(L.t(t), style: TextStyle(color: p.tx, fontSize: 15.5, fontWeight: FontWeight.bold));
+
   @override
   Widget build(BuildContext c) {
     final p = c.pal;
@@ -304,8 +308,27 @@ class _ThemeSheetState extends State<ThemeSheet> {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       sheetTitle(c, 'Theme'),
       const SizedBox(height: 8),
+      // ---- holiday themes: 2 per row, with a picture of their scene
+      _head(p, 'Holiday themes'),
+      const SizedBox(height: 10),
+      GridView.count(crossAxisCount: 2, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(), mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 1.2, children: [
+        for (final t in holidayThemes) GestureDetector(onTap: () { widget.onPick(t.id); Navigator.pop(c); }, child: Column(children: [
+          Expanded(child: AnimatedContainer(duration: const Duration(milliseconds: 200), padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: st.themeId == t.id ? p.a : p.mut.withOpacity(.2), width: st.themeId == t.id ? 2.5 : 1)),
+            child: ClipRRect(borderRadius: BorderRadius.circular(14), child: HolidayThumb(holidayOf(t.id)!)))),
+          const SizedBox(height: 6),
+          FitText(L.theme(t.name), style: TextStyle(color: p.tx, fontSize: 12.5, fontWeight: FontWeight.w600)),
+        ])),
+      ]),
+      const SizedBox(height: 10),
+      ToggleRow('Moving effects', 'Snow, fireworks, lanterns and flowers. Turn off to save battery.', st.holidayFx,
+          (v) { setState(() => st.holidayFx = v); st.changed(); }),
+      const SizedBox(height: 12),
+      _head(p, 'Colours'),
+      const SizedBox(height: 10),
       GridView.count(crossAxisCount: 3, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(), mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 1.05, children: [
-        for (final t in allThemes) GestureDetector(onTap: () { widget.onPick(t.id); Navigator.pop(c); }, child: AnimatedContainer(
+        for (final t in colourThemes) GestureDetector(onTap: () { widget.onPick(t.id); Navigator.pop(c); }, child: AnimatedContainer(
           duration: const Duration(milliseconds: 200), padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(color: t.bg, borderRadius: BorderRadius.circular(16),
               border: Border.all(color: st.themeId == t.id ? t.a : p.mut.withOpacity(.2), width: st.themeId == t.id ? 2.5 : 1)),
@@ -321,7 +344,7 @@ class _ThemeSheetState extends State<ThemeSheet> {
       ]),
       // ---- wallpaper: own picture behind the app, Smart theme from its colours
       const SizedBox(height: 18),
-      Text(L.t('Wallpaper'), style: TextStyle(color: p.tx, fontSize: 15.5, fontWeight: FontWeight.bold)),
+      _head(p, 'Wallpaper'),
       const SizedBox(height: 4),
       Text(L.t('Your own picture behind the app. The Smart theme takes its colours.'), style: TextStyle(color: p.mut, fontSize: 12)),
       const SizedBox(height: 10),
@@ -365,7 +388,7 @@ class AboutSheet extends StatelessWidget {
         decoration: BoxDecoration(gradient: g, color: g == null ? p.card2 : null, borderRadius: BorderRadius.circular(18)),
         child: Row(children: [
           Container(width: 48, height: 48, decoration: BoxDecoration(shape: g != null ? BoxShape.circle : BoxShape.rectangle, borderRadius: g != null ? null : BorderRadius.circular(14),
-              color: g != null ? Colors.white24 : null, gradient: g == null ? p.grad : null), child: Icon(ic, color: Colors.white)),
+              color: g != null ? Colors.white24 : null, gradient: g == null ? p.grad : null), child: Icon(ic, color: g != null ? Colors.white : p.onGrad)),
           const SizedBox(width: 14),
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(L.t(t), style: TextStyle(color: g != null ? Colors.white : p.tx, fontSize: 15.5, fontWeight: FontWeight.bold)),

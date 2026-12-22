@@ -12,6 +12,8 @@ class Palette {
         Color.lerp(x.tx, y.tx, t)!, Color.lerp(x.mut, y.mut, t)!, Color.lerp(x.a, y.a, t)!, Color.lerp(x.b, y.b, t)!, y.dark);
 
   LinearGradient get grad => LinearGradient(colors: [a, b], begin: Alignment.topLeft, end: Alignment.bottomRight);
+  /// Text and icons on the gradient: dark on the bright gold of New Year / Chinese New Year, else white.
+  Color get onGrad => id == 'newyear' || id == 'chinese' ? const Color(0xFF3A1408) : const Color(0xFFFFFFFF);
   static const ok = Color(0xFF2EE6A6), ok2 = Color(0xFF19C98F), bad = Color(0xFFFF5D7A), warn = Color(0xFFFFC857);
 }
 
@@ -35,14 +37,23 @@ final List<Palette> themes = [
   _p('mint', 'Mint', '#eefaf4', '#ffffff', '#def5e9', '#12332a', '#5f8a78', '#10b981', '#06b6d4', false),
 ];
 
+/// Holiday themes: a colour theme plus a living scene behind the main screen (holiday_art.dart, ui/holiday.dart).
+final List<Palette> holidayThemes = [
+  _p('christmas', 'Christmas', '#0b1f2c', '#14323f', '#1c4353', '#f2f8fa', '#a3bec8', '#f0485d', '#f4694f', true),
+  _p('newyear', 'New Year', '#0c0e26', '#191b40', '#252857', '#f6f3ff', '#a9a6d0', '#ffd36b', '#ff7ab8', true),
+  _p('chinese', 'Chinese New Year', '#3a0a11', '#58131b', '#701c24', '#fff3e0', '#e0ad9d', '#ffc64d', '#ff8f45', true),
+  _p('khmer', 'Khmer New Year', '#fff0cf', '#ffffff', '#fff1d6', '#43210c', '#855f3f', '#d9541e', '#d63a7a', false),
+];
+
 const defaultThemeId = 'light';
 
 /// "Smart": made from the wallpaper's colours (wallpaper.dart). Null without a wallpaper.
 const smartId = 'smart';
 Palette? smartTheme;
 
-/// The themes to choose from: Smart first when there is one.
-List<Palette> get allThemes => [if (smartTheme != null) smartTheme!, ...themes];
+/// The plain colour themes to choose from: Smart first when there is one.
+List<Palette> get colourThemes => [if (smartTheme != null) smartTheme!, ...themes];
+List<Palette> get allThemes => [...colourThemes, ...holidayThemes];
 
 Palette themeById(String? id) => allThemes.firstWhere((t) => t.id == id, orElse: () => themes.firstWhere((t) => t.id == defaultThemeId));
 

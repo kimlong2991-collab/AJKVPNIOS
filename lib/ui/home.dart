@@ -10,6 +10,7 @@ import '../qr.dart';
 import '../store.dart';
 import '../theme.dart';
 import '../wallpaper.dart';
+import 'holiday.dart';
 import 'flag_text.dart';
 import 'fx.dart';
 import 'lang_sheet.dart';
@@ -280,8 +281,12 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
     _cur = rows;
     final key = st.currentGroup ?? 'all';
     final waterfall = key != _listKey; _listKey = key;
-    return Scaffold(
-      key: scaffold, backgroundColor: Wallpaper.has ? Colors.transparent : p.bg, drawer: _drawer(c), drawerScrimColor: Colors.black54,
+    // the footer: 12 + 74 (power button) + 12 + the home indicator; the holiday scene stands on it
+    final pad = MediaQuery.of(c).padding;
+    return Stack(fit: StackFit.expand, children: [
+      HolidayBackdrop(p: p, effects: st.holidayFx, footer: 98 + pad.bottom, top: pad.top),
+      Scaffold(
+      key: scaffold, backgroundColor: Colors.transparent, drawer: _drawer(c), drawerScrimColor: Colors.black54,
       onDrawerChanged: (open) { _drawerOpen = open; open ? drawerAc.forward() : drawerAc.reverse(); },
       body: SafeArea(bottom: false, child: Column(children: [
         _header(c),
@@ -294,7 +299,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
               child: _Wave(ctl: wave, center: _waveCenter, index: i, child: _row(c, rows[i]))))))),
       ])),
       bottomNavigationBar: _footer(c),
-    );
+    )]);
   }
 
   /// The list. In the All view every subscription is ONE container (its name, then its servers under it, on one soft panel);
@@ -340,7 +345,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
               gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [p.a.withOpacity(.22), p.b.withOpacity(.10)])),
           child: Padding(padding: const EdgeInsets.fromLTRB(12, 11, 4, 11), child: Row(children: [
             Container(width: 40, height: 40, decoration: BoxDecoration(borderRadius: BorderRadius.circular(12), gradient: p.grad),
-                child: const Icon(Icons.inbox_outlined, color: Colors.white, size: 20)),
+                child: Icon(Icons.inbox_outlined, color: p.onGrad, size: 20)),
             const SizedBox(width: 12),
             Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               FlagText(sub.name, maxLines: 1, style: TextStyle(color: p.tx, fontSize: 16, fontWeight: FontWeight.w700)),
@@ -444,10 +449,10 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
         child: AnimatedContainer(duration: const Duration(milliseconds: 220), padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
           decoration: BoxDecoration(borderRadius: BorderRadius.circular(20), gradient: on ? p.grad : null, color: on ? null : p.card),
           child: Row(children: [
-            if (g != null) Padding(padding: const EdgeInsets.only(right: 6), child: Icon(st.isSubGroup(g.id) ? Icons.cloud_outlined : Icons.folder_outlined, size: 15, color: on ? Colors.white : p.a)),
-            FlagText(label, style: TextStyle(color: on ? Colors.white : p.tx, fontSize: 13.5, fontWeight: FontWeight.w600)),
+            if (g != null) Padding(padding: const EdgeInsets.only(right: 6), child: Icon(st.isSubGroup(g.id) ? Icons.cloud_outlined : Icons.folder_outlined, size: 15, color: on ? p.onGrad : p.a)),
+            FlagText(label, style: TextStyle(color: on ? p.onGrad : p.tx, fontSize: 13.5, fontWeight: FontWeight.w600)),
             const SizedBox(width: 6),
-            Text('$n', style: TextStyle(color: on ? Colors.white70 : p.mut, fontSize: 12)),
+            Text('$n', style: TextStyle(color: on ? p.onGrad.withOpacity(.7) : p.mut, fontSize: 12)),
           ]))));
     }
     return SizedBox(height: 42, child: ListView(controller: chipsCtl, scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
@@ -579,7 +584,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
             Transform.translate(offset: Offset(dx, 0), child: Transform.scale(scale: popScale, child: AnimatedOpacity(duration: const Duration(milliseconds: 200), opacity: busy ? .6 : 1,
               child: Container(width: 60, height: 60, decoration: BoxDecoration(shape: BoxShape.circle, gradient: on ? const LinearGradient(colors: [Palette.ok, Palette.ok2]) : p.grad,
                   boxShadow: [BoxShadow(color: (on ? Palette.ok : p.a).withOpacity(.45), blurRadius: 16, offset: const Offset(0, 6))]),
-                child: busy ? const Padding(padding: EdgeInsets.all(18), child: CircularProgressIndicator(strokeWidth: 3, color: Colors.white)) : const Icon(Icons.power_settings_new_rounded, color: Colors.white, size: 30))))),
+                child: busy ? Padding(padding: const EdgeInsets.all(18), child: CircularProgressIndicator(strokeWidth: 3, color: p.onGrad)) : Icon(Icons.power_settings_new_rounded, color: on ? Colors.white : p.onGrad, size: 30))))),
           ]));
         })),
       ]),

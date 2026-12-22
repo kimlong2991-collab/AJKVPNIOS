@@ -71,7 +71,7 @@ class Segmented extends StatelessWidget {
           GestureDetector(onTap: () => onChanged(i), child: AnimatedContainer(
             duration: const Duration(milliseconds: 200), padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
             decoration: BoxDecoration(borderRadius: BorderRadius.circular(11), gradient: i == sel ? p.grad : null),
-            child: Text(L.t(items[i]), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: i == sel ? Colors.white : p.mut)))),
+            child: Text(L.t(items[i]), style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: i == sel ? p.onGrad : p.mut)))),
       ]),
     );
   }
@@ -160,7 +160,7 @@ class GradButton extends StatelessWidget {
     return GestureDetector(onTap: onTap, child: Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12), alignment: Alignment.center,
       decoration: BoxDecoration(borderRadius: BorderRadius.circular(14), gradient: ghost ? null : p.grad, color: ghost ? p.card2 : null),
-      child: FitText(L.msg(text), maxLines: 2, textAlign: TextAlign.center, style: TextStyle(color: ghost ? p.tx : Colors.white, fontSize: 14.5, fontWeight: FontWeight.bold))));
+      child: FitText(L.msg(text), maxLines: 2, textAlign: TextAlign.center, style: TextStyle(color: ghost ? p.tx : p.onGrad, fontSize: 14.5, fontWeight: FontWeight.bold))));
   }
 }
 
