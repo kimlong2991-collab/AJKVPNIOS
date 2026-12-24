@@ -35,7 +35,7 @@ type tcpFlow struct {
 // Now windows are scaled (RFC 7323) and a busy download buffers up to 1 MB, inside a shared budget so the
 // extension's ~50 MB is never at risk with many connections.
 const (
-	flowOurMss      = 1460
+	flowOurMss      = 1380             // tunnel MTU 1420 - 40
 	flowCapMin      = 64 * 1024        // every flow may always buffer this much
 	flowCapMax      = 1024 * 1024      // a busy download may grow to this ...
 	flowBudget      = 12 * 1024 * 1024 // ... while all flows together hold less than this

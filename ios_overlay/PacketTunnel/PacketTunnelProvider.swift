@@ -12,13 +12,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var running = false
     private var hevStarted = false              // hev-socks5-tunnel owns the utun device
     private let hevLock = NSLock()
-    static let hevMtu = 1400                     // safe on every iPhone / carrier; 8500 never reached some devices (ping ok, 0 speed)
+    static let hevMtu = 1420                     // safe on every iPhone / carrier; 8500 never reached some devices (ping ok, 0 speed)
     private var monitor: NWPathMonitor?
     private var addrTimer: DispatchSourceTimer?
-    private var lastIface = ""
+    private var lastLink = ""                   // "wifi|en0": the network we are on
+    private var lastIPs = Set<String>()         // ... and this phone's IPv4 addresses there
     private var lastNetReset = 0.0
-    private var lastOnline = ""                 // signature of the last network we were on
+    private var resetWaiting = false
     private var offlineSince = 0.0
+    private var noAddrSince = 0.0
     private let pathQ = DispatchQueue(label: "ajk.tun.path")
 
     static let lan = [("10.0.0.0", "255.0.0.0"), ("172.16.0.0", "255.240.0.0"), ("192.168.0.0", "255.255.0.0"),
@@ -57,14 +59,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         writer = w
         engine = eng
-        // Connect() is blocking (end-to-end server check): never on the provider's queue
+        let exact = options?["exact"] != nil
+        // One tap = connected: the VPN comes up at once and the server is checked behind it (verify), like v2rayNG. DNS
+        // tunnels and WARP need the server first: connect(), which waits. Both block: never on the provider's queue.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            do { try eng.connect() } catch {
+            var fast = false
+            do {
+                // Smart connect (when on): test the servers, take the fastest that works. Not for a server tapped in the app.
+                if !exact { try eng.pick() }
+                fast = eng.fastStart()
+                if fast { try eng.prepare() } else { try eng.connect() }
+            } catch {
                 self.teardown()
                 completionHandler(PacketTunnelProvider.err(error.localizedDescription))
                 return
             }
+            let checkLater = fast
             self.setTunnelNetworkSettings(self.settings(eng)) { err in
                 if let err = err {
                     self.teardown()
@@ -73,12 +84,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 eng.start()
                 self.running = true
-                // WARP: raw packets go to WireGuard through packetFlow (no hev); else hev reads the device, or the Go stack
-                if eng.warpOn() || !self.startHev(eng) { self.readLoop() }
-                self.watchNetwork()
-                self.recheckLater()
-                completionHandler(nil)
+                completionHandler(nil)                       // packets wait in the device until hev reads them
+                DispatchQueue.global(qos: .userInitiated).async {
+                    // WARP: raw packets go to WireGuard through packetFlow (no hev); else hev reads the device, or the Go stack
+                    if eng.warpOn() || !self.startHev(eng) { self.readLoop() }
+                    self.watchNetwork()
+                    self.recheckLater()
+                    if checkLater {
+                        if eng.directPending() { self.recheckDirect() }     // the answer came too late for the first settings
+                        self.verify(eng)
+                    }
+                }
+                // Control Center / widget: show the new state
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { VpnWidgets.reload() }
             }
+        }
+    }
+
+    /// Does the server really carry traffic? The VPN is already up; a server that does not answer (3 tries) ends it.
+    private func verify(_ eng: AjkcoreEngine) {
+        do { try eng.verify() } catch {
+            guard running, engine === eng else { return }
+            let e = PacketTunnelProvider.err(error.localizedDescription)
+            teardown()
+            cancelTunnelWithError(e)
+            VpnWidgets.reload()
         }
     }
 
@@ -120,7 +150,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let d = NEDNSSettings(servers: dns.isEmpty ? ["8.8.8.8", "1.1.1.1"] : dns)
         d.matchDomains = [""]
         s.dnsSettings = d
-        // WARP: 1280 (WireGuard inside the tunnel); else hev's 8500 (the Go stack, fallback, caps TCP segments itself)
+        // WARP: 1280 (WireGuard inside the tunnel); else 1420, the same for hev and the Go stack
         let wm = eng.tunMtu()
         s.mtu = NSNumber(value: wm > 0 ? wm : PacketTunnelProvider.hevMtu)
         return s
@@ -142,6 +172,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // a busy phone could pass iOS's ~50 MB and the VPN was killed. At the cap the least recently used one is closed.
         // TCP idle time 1 h: hev's default closes a quiet connection after 5 min, and Apple push / chat connections
         // are quiet for longer than that - notifications stopped until the phone connected again.
+        // UDP that got no answer yet: 60 s (hev's default is 10 s, a slow game login or matchmaking lost its port).
         let cfg = """
         tunnel:
           mtu: \(PacketTunnelProvider.hevMtu)
@@ -159,6 +190,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           connect-timeout: 10000
           tcp-read-write-timeout: 3600000
           udp-read-write-timeout: 180000
+          udp-new-timeout: 60000
           log-level: warn
 
         """
@@ -181,6 +213,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return false
         }
         hevLock.lock(); hevStarted = true; hevLock.unlock()
+        if !running || engine !== eng { stopHev(); return true }    // stopped in this moment
         // iOS may apply Include All Networks only once the VPN shows "connected": look again
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkHev(eng) }
         return true
@@ -250,7 +283,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// A change is: another interface (Wi-Fi <-> mobile data), the network coming back after it was lost (airplane mode,
     /// no signal), or the same interface getting another IPv4 address (mobile data re-attach, 4G <-> 5G, DHCP renew).
     /// The address is checked on every path update and every 5 s.
-    private func watchNetwork() {
+    private func watchNetwork() { pathQ.async { [weak self] in self?.startMonitor() } }
+
+    private func startMonitor() {
+        guard running, monitor == nil else { return }
         let m = NWPathMonitor()
         m.pathUpdateHandler = { [weak self] path in self?.checkPath(path) }
         m.start(queue: pathQ)
@@ -262,13 +298,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         addrTimer = t
     }
 
-    /// Interface type + name + its IPv4 addresses ("none" while offline).
-    private func signature(_ path: Network.NWPath) -> String {
-        if path.status != .satisfied { return "none" }
+    /// Interface type and name.
+    private func link(_ path: Network.NWPath) -> (id: String, name: String) {
         let kind: String = path.usesInterfaceType(.wifi) ? "wifi" : path.usesInterfaceType(.cellular) ? "cell"
             : path.usesInterfaceType(.wiredEthernet) ? "wired" : "other"
         let name = path.availableInterfaces.first { $0.type != .other }?.name ?? ""
-        return kind + "|" + name + "|" + PacketTunnelProvider.ipv4(of: name).sorted().joined(separator: ",")
+        return (kind + "|" + name, name)
     }
 
     private static func ipv4(of iface: String) -> [String] {
@@ -295,25 +330,46 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// pinged and only a dead one is replaced. Another network / address, or offline for longer, resets everything.
     static let blipSec = 20.0
 
+    /// Connections are cut only when they cannot live on: another interface, or the address they use is gone. A second
+    /// address coming or going, or an address missing for a moment (DHCP renew, a cell handover), used to cut everything.
     private func checkPath(_ path: Network.NWPath) {
         guard running else { return }
-        let sig = signature(path)
-        if sig == lastIface { return }
-        let first = lastIface.isEmpty
-        lastIface = sig
         let t = Date().timeIntervalSince1970
-        if sig == "none" { if offlineSince == 0 { offlineSince = t }; return }
-        let was = lastOnline, off = offlineSince
-        lastOnline = sig
-        offlineSince = 0
-        if first { return }
-        if sig == was && off > 0 && t - off < PacketTunnelProvider.blipSec {
-            engine?.checkNow()
+        if path.status != .satisfied { if offlineSince == 0 { offlineSince = t }; return }
+        let l = link(path)
+        let ips = Set(PacketTunnelProvider.ipv4(of: l.name))
+        let off = offlineSince > 0 ? t - offlineSince : 0
+        if lastLink.isEmpty { lastLink = l.id; lastIPs = ips; offlineSince = 0; return }
+        if l.id == lastLink {
+            if ips.isEmpty && !lastIPs.isEmpty {
+                if noAddrSince == 0 { noAddrSince = t }
+                if t - noAddrSince < 10 { return }                       // looked at again within 5 s
+            } else if (ips.isEmpty && lastIPs.isEmpty) || !ips.isDisjoint(with: lastIPs) {
+                lastIPs = ips; offlineSince = 0; noAddrSince = 0
+                if off >= PacketTunnelProvider.blipSec { netReset() }
+                else if off > 0 { engine?.checkNow() }
+                return
+            }
+        }
+        lastLink = l.id; lastIPs = ips; offlineSince = 0; noAddrSince = 0
+        netReset()
+    }
+
+    /// One switch fires several path updates: at most one rebuild per 3 s, and the last change is never lost (Wi-Fi is
+    /// often reported before it has its address; that second update used to be skipped).
+    private func netReset() {
+        let left = 3 - (Date().timeIntervalSince1970 - lastNetReset)
+        if left > 0 {
+            if resetWaiting { return }
+            resetWaiting = true
+            pathQ.asyncAfter(deadline: .now() + left) { [weak self] in
+                guard let self = self else { return }
+                self.resetWaiting = false
+                if self.running { self.netReset() }
+            }
             return
         }
-        // one switch fires several path updates: at most once per 3 s
-        if t - lastNetReset < 3 { return }
-        lastNetReset = t
+        lastNetReset = Date().timeIntervalSince1970
         engine?.networkChanged()
         pathQ.asyncAfter(deadline: .now() + 1) { [weak self] in self?.recheckDirect() }
         recheckLater()
@@ -339,12 +395,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // ------------------------------------------------------------------ lifecycle
     private func teardown() {
+        running = false
         pathQ.sync {
             monitor?.cancel(); monitor = nil
             addrTimer?.cancel(); addrTimer = nil
-            lastIface = ""; lastOnline = ""; offlineSince = 0
+            lastLink = ""; lastIPs = []; offlineSince = 0; noAddrSince = 0; lastNetReset = 0
         }
-        running = false
         stopHev()
         engine?.stop()
         engine = nil
@@ -353,6 +409,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         teardown()
+        VpnWidgets.reload()
         completionHandler()
     }
 

@@ -71,7 +71,7 @@ enum VpnStatus { idle, connecting, connected, error }
 class AppStore extends ChangeNotifier {
   static const ccDefault = 0, ccBbr = 1, ccCubic = 2, ccBbr2 = 3, ccBbr3 = 4;
   /// Latency shown = measured x 50 % (same scaling as the Android app: 100 ms measured -> 50 ms shown).
-  static const appVersion = '1.3.4';   // keep in step with pubspec.yaml version
+  static const appVersion = '1.4.26';   // keep in step with pubspec.yaml version
 
   late SharedPreferences _p;
   final List<ServerEntry> servers = [];
@@ -95,6 +95,8 @@ class AppStore extends ChangeNotifier {
   static bool get canIncludeAll => iosVersion == 0 || iosVersion >= 1604;
   /// Include Local Networks (excludeLocalNetworks) needs iOS 14.2; older iOS: off, locked.
   static bool get canIncludeLocal => iosVersion == 0 || iosVersion >= 1402;
+  /// Smart connect: "Connect" takes the fastest server that works and replaces one that stops working (gocore/smart.go).
+  bool smartConnect = false;
   int congestion = ccBbr3;                                        // first install: BBR v3
   /// AJK-MUX (XTCP / XUDP): app connections share a few warm tunnels (old servers are detected and used the old way).
   bool mux = true;
@@ -185,6 +187,7 @@ class AppStore extends ChangeNotifier {
     muxSessions = (mn == 2 || mn == 4 || mn == 8) ? mn : 4;
     quic = _p.getBool('quic') ?? false;
     warp = _p.getBool('warp') ?? false;
+    smartConnect = _p.getBool('smart_connect') ?? false;            // off until the user turns it on
     themeId = _p.getString('theme') ?? defaultTheme;
     wallDim = (_p.getDouble('wall_dim') ?? Wallpaper.defaultDim).clamp(0.0, 0.8);
     smartSaved = _p.getString('smart') ?? '';
@@ -206,6 +209,7 @@ class AppStore extends ChangeNotifier {
       },
     );
     _auto = Timer.periodic(const Duration(minutes: 1), (_) => autoUpdate());
+    _syncSoon();
     notifyListeners();
     autoUpdate();
   }
@@ -220,6 +224,7 @@ class AppStore extends ChangeNotifier {
   String _newId() => List.generate(16, (_) => _rnd.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
 
   void save() {
+    _syncSoon();
     _p.setString('servers', jsonEncode([for (final s in servers) {'id': s.id, 'link': s.profile.toLink(), if (s.groupId != null) 'group': s.groupId, if (s.subId != null) 'sub': s.subId}]));
     _p.setString('groups', jsonEncode([for (final g in groups) {'id': g.id, 'name': g.name}]));
     _p.setString('subscriptions', jsonEncode([for (final x in subs) {'id': x.id, 'url': x.url, 'name': x.name, 'ok': x.lastOk, 'insecure': x.insecure,
@@ -228,7 +233,7 @@ class AppStore extends ChangeNotifier {
     if (selectedId == null) { _p.remove('selected'); } else { _p.setString('selected', selectedId!); }
     _p.setString('dns1', dns1); _p.setString('dns2', dns2); _p.setBool('bypass_lan', bypassLan); _p.setInt('congestion', congestion);
     _p.setBool('dns_cache', dnsCache); _p.setBool('include_all', includeAll); _p.setBool('include_local', includeLocal); _p.setBool('include_apns', includeApns); _p.setBool('dns_on', dnsOn); _p.setString('theme', themeId); _p.setString('lang', lang); _p.setDouble('wall_dim', wallDim); _p.setString('smart', smartSaved); _p.setBool('holiday_fx', holidayFx);
-    _p.setBool('mux', mux); _p.setInt('mux_sessions', muxSessions); _p.setBool('quic', quic); _p.setBool('warp', warp);
+    _p.setBool('mux', mux); _p.setInt('mux_sessions', muxSessions); _p.setBool('quic', quic); _p.setBool('warp', warp); _p.setBool('smart_connect', smartConnect);
   }
 
   void changed() { save(); notifyListeners(); }
@@ -453,8 +458,55 @@ class AppStore extends ChangeNotifier {
     return [dns1.trim(), dns2.trim()].where(re.hasMatch).toList();
   }
 
-  Future<void> connect() async {
+  // Fixed: no mux, QUIC refused (apps use TCP), calls / SMS / MMS (cellular services) stay outside the VPN.
+  // Include All Networks / Local Networks / APNs: the user's choice in Settings.
+  String _config(ServerEntry e) => jsonEncode({'profile': e.profile.toNative(), 'serverId': e.id,
+      if (smartConnect) 'smart': [for (final s in _smartList(e)) {'id': s.id, 'profile': s.profile.toNative()}],
+      'dns': dnsServers(), 'bypassLan': false, 'congestion': congestion,
+      'dnsCache': dnsCache, 'deviceId': deviceUuid, 'deviceName': deviceName,
+      'mux': false, 'muxSessions': muxSessions, 'quic': false,
+      'includeAll': includeAll && canIncludeAll, 'includeLocal': includeLocal && canIncludeLocal, 'includeApns': includeApns, 'chatDirect': false, 'includeCellular': false,
+      'warp': warp});
+
+  bool _usable(ServerEntry e) => !e.profile.notice && !e.profile.isExpired && allowedHere(e.profile);
+
+  /// Servers for Smart connect, at most 30: the selected one first, servers that failed their last ping test last.
+  List<ServerEntry> _smartList(ServerEntry first) {
+    final rest = servers.where((s) => s.id != first.id && _usable(s)).toList();
+    return [first, ...rest.where((s) => s.pingMs != ServerEntry.pingFailed), ...rest.where((s) => s.pingMs == ServerEntry.pingFailed)].take(30).toList();
+  }
+
+  /// The selected server, or with Smart connect any usable one when the selected one has ended.
+  ServerEntry? get _start {
     final e = selected;
+    if (!smartConnect || (e != null && _usable(e))) return e;
+    return servers.where(_usable).firstOrNull ?? e;
+  }
+
+  String _title(ServerEntry e) => smartConnect ? 'AJKVPN Smart' : e.profile.lock ? 'AJKVPN' : e.profile.name;
+
+  /// Smart connect is looking for a server right now.
+  bool get picking => status == VpnStatus.connecting && smartConnect && !_exact;
+  bool _exact = false, _switching = false;
+
+  /// The Control Center button, the widget and Shortcuts connect without the app: what they connect to is kept equal to the
+  /// server and settings chosen here (only while the VPN is off). No usable server: nothing to connect to.
+  Timer? _syncTimer;
+  void _syncSoon() {
+    if (kIsWeb) return;
+    _syncTimer?.cancel();
+    _syncTimer = Timer(const Duration(milliseconds: 700), () {
+      if (status == VpnStatus.connected || status == VpnStatus.connecting) return;
+      final e = _start;
+      if (e == null || !_usable(e)) { Native.prepare('', 'AJKVPN'); return; }
+      Native.prepare(_config(e), _title(e));
+    });
+  }
+
+  /// [exact]: the user tapped this very server, Smart connect does not choose another one (unless it is dead).
+  Future<void> connect({bool exact = false}) async {
+    _exact = exact; _switching = false;
+    final e = exact ? selected : _start;
     if (e == null) return;
     if (kIsWeb) {
       status = VpnStatus.error;
@@ -469,18 +521,13 @@ class AppStore extends ChangeNotifier {
     else if (!allowedHere(p)) { err = 'This server is locked to another device'; }
     if (err != null) { status = VpnStatus.error; error = ErrText.clean(err); notifyListeners(); return; }
     status = VpnStatus.connecting; error = null; connectedId = e.id; notifyListeners();
-    // Fixed: no mux, QUIC refused (apps use TCP), calls / SMS / MMS (cellular services) stay outside the VPN.
-    // Include All Networks / Local Networks / APNs: the user's choice in Settings.
-    final cfg = jsonEncode({'profile': p.toNative(), 'dns': dnsServers(), 'bypassLan': false, 'congestion': congestion,
-      'dnsCache': dnsCache, 'deviceId': deviceUuid, 'deviceName': deviceName,
-      'mux': false, 'muxSessions': muxSessions, 'quic': false,
-      'includeAll': includeAll && canIncludeAll, 'includeLocal': includeLocal && canIncludeLocal, 'includeApns': includeApns, 'chatDirect': false, 'includeCellular': false,
-      'warp': warp});
+    _syncTimer?.cancel();
+    final cfg = _config(e);
     _connTimer?.cancel();
-    _connTimer = Timer(const Duration(seconds: 25), () {
+    _connTimer = Timer(Duration(seconds: smartConnect ? 75 : 25), () {
       if (status == VpnStatus.connecting) { status = VpnStatus.error; error ??= 'Connection failed'; Native.disconnect(); notifyListeners(); }
     });
-    try { await Native.connect(cfg, p.lock ? 'AJKVPN' : p.name); }
+    try { await Native.connect(cfg, _title(e), exact: exact); }
     catch (ex) { status = VpnStatus.error; error = ErrText.clean(ex is PlatformException ? (ex.message ?? 'VPN error') : '$ex'); notifyListeners(); }
   }
 
@@ -488,15 +535,17 @@ class AppStore extends ChangeNotifier {
     _connTimer?.cancel();
     status = VpnStatus.idle; error = null; connectedAt = null; notifyListeners();
     await Native.disconnect();
+    _syncSoon();                                           // settings changed while it was on
   }
 
   /// While connected, picking another server reconnects with it.
   Future<void> select(String id) async {
     selectedId = id; changed();
     if (status == VpnStatus.connected || status == VpnStatus.connecting) {
+      _switching = true;                                   // events of the old server do not count any more
       await Native.disconnect();
       await Future.delayed(const Duration(milliseconds: 600));
-      await connect();
+      await connect(exact: true);
     }
   }
 
@@ -507,12 +556,16 @@ class AppStore extends ChangeNotifier {
       case 'connected':
         _connTimer?.cancel();
         status = VpnStatus.connected;
+        if (prev != VpnStatus.connected && prev != VpnStatus.connecting) connectedId = selectedId;   // from the Control Center
+        // Smart connect chose (or changed to) another server: show that one
+        final sid = ev['server'] as String?;
+        if (smartConnect && !_switching && sid != null && sid != connectedId && find(sid) != null) { connectedId = sid; selectedId = sid; save(); }
         connectedAt ??= DateTime.now();
         upBytes = (ev['up'] as num?)?.toInt() ?? upBytes;
         downBytes = (ev['down'] as num?)?.toInt() ?? downBytes;
         error = null;
       case 'connecting':
-        if (status != VpnStatus.connecting) { status = VpnStatus.connecting; }
+        if (status != VpnStatus.connecting) { status = VpnStatus.connecting; if (prev != VpnStatus.connected) connectedId = selectedId; }
       case 'disconnecting':
         break;
       default:
@@ -521,6 +574,7 @@ class AppStore extends ChangeNotifier {
         if (er != null && (prev == VpnStatus.connecting || prev == VpnStatus.connected)) { status = VpnStatus.error; error = ErrText.clean(er); _connTimer?.cancel(); }
         else if (prev == VpnStatus.connecting) { /* the extension has not reported yet: stay "connecting" (timeout below) */ }
         else if (prev == VpnStatus.connected) { status = VpnStatus.idle; }
+        if (prev == VpnStatus.connected) _syncSoon();
     }
     notifyListeners();
   }
@@ -544,7 +598,7 @@ class AppStore extends ChangeNotifier {
   }
 
   @override
-  void dispose() { _ev?.cancel(); _auto?.cancel(); _reveal?.cancel(); super.dispose(); }
+  void dispose() { _syncTimer?.cancel(); _ev?.cancel(); _auto?.cancel(); _reveal?.cancel(); super.dispose(); }
 }
 
 /// Subscription URL import (port of Subscription.kt). The URL answers plain text: one ajk:// link per line (or base64 of that,

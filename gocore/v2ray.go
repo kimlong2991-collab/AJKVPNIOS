@@ -14,9 +14,7 @@ import (
 // v2Conn is one VLESS or VMess connection over TCP / TLS / WebSocket / HTTPUpgrade / gRPC / XHTTP.
 type v2Conn struct {
 	vmess, udp, mux bool
-	tcp             *tcpConn
-	ws              *wsStream
-	st              chunkStream // gRPC or XHTTP (HTTP/2)
+	st              chunkStream // the transport
 	key, iv         []byte
 	verify          byte
 	sent, received  int
@@ -28,59 +26,74 @@ type v2Conn struct {
 	closeOnce       sync.Once
 }
 
-// openV2 opens a connection. mux: command 3 (Mux.Cool / XUDP): no address in the header, the body is a byte stream.
-func openV2(p *Profile, udp bool, host string, port int, mux bool) (*v2Conn, error) {
-	hx := strings.ReplaceAll(strings.TrimSpace(p.Secret), "-", "")
-	id, err := hex.DecodeString(hx)
-	if err != nil || len(hx) != 32 || len(id) != 16 {
-		return nil, ajkErr("V2RAY needs a UUID")
-	}
-	v := &v2Conn{vmess: p.Proto == "vmess", udp: udp && !mux, mux: mux, key: randBytes(16), iv: randBytes(16),
-		verify: randBytes(1)[0]}
+// openV2Transport: TCP / TLS / WebSocket / HTTPUpgrade / gRPC / XHTTP up to the point where the VLESS / VMess request goes
+// out. Nothing in it belongs to one app connection yet, so the client keeps a few of them ready (client.go).
+func openV2Transport(p *Profile) (chunkStream, error) {
 	switch p.Net {
 	case "ws":
-		if v.ws, err = openWS(p); err != nil {
-			return nil, err
-		}
-	case "tcp":
-		if v.tcp, err = transportConnect(p); err != nil {
-			return nil, err
-		}
-	case "httpupgrade":
-		t, err := transportConnect(p)
+		w, err := openWS(p)
 		if err != nil {
 			return nil, err
 		}
-		req := "GET " + p.Path + " HTTP/1.1\r\nHost: " + p.hostHeader() + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUser-Agent: Mozilla/5.0\r\n\r\n"
-		if err := t.send([]byte(req)); err != nil {
-			t.close()
+		return w, nil
+	case "tcp":
+		t, err := openTCPStream(p)
+		if err != nil {
 			return nil, err
 		}
-		var head string
-		if err := t.withDeadline(15, func() (e error) { head, e = t.readHead(); return }); err != nil {
-			t.close()
+		return t, nil
+	case "httpupgrade":
+		u, err := openUpgrade(p)
+		if err != nil {
 			return nil, err
 		}
-		if !httpStatusIs(head, "101") {
-			t.close()
-			return nil, ajkErr("httpupgrade refused")
-		}
-		v.tcp = t
+		return u, nil
 	case "grpc":
 		g, err := openGrpc(p)
 		if err != nil {
 			return nil, err
 		}
-		v.st = g
+		return g, nil
 	case "xhttp", "splithttp":
 		x, err := openV2Xhttp(p)
 		if err != nil {
 			return nil, err
 		}
-		v.st = x
-	default:
-		return nil, ajkErr("V2RAY over " + p.Net + " is not supported on iOS yet")
+		return x, nil
 	}
+	return nil, ajkErr("V2RAY over " + p.Net + " is not supported on iOS yet")
+}
+
+func v2ID(p *Profile) ([]byte, error) {
+	hx := strings.ReplaceAll(strings.TrimSpace(p.Secret), "-", "")
+	id, err := hex.DecodeString(hx)
+	if err != nil || len(id) != 16 {
+		return nil, ajkErr("V2RAY needs a UUID")
+	}
+	return id, nil
+}
+
+// openV2 opens a connection. mux: command 3 (Mux.Cool / XUDP): no address in the header, the body is a byte stream.
+func openV2(p *Profile, udp bool, host string, port int, mux bool) (*v2Conn, error) {
+	if _, err := v2ID(p); err != nil {
+		return nil, err
+	}
+	st, err := openV2Transport(p)
+	if err != nil {
+		return nil, err
+	}
+	return openV2On(p, st, udp, host, port, mux)
+}
+
+// openV2On sends the request on an open transport (closed when that fails).
+func openV2On(p *Profile, st chunkStream, udp bool, host string, port int, mux bool) (*v2Conn, error) {
+	id, err := v2ID(p)
+	if err != nil {
+		st.close()
+		return nil, err
+	}
+	v := &v2Conn{vmess: p.Proto == "vmess", udp: udp && !mux, mux: mux, key: randBytes(16), iv: randBytes(16),
+		verify: randBytes(1)[0], st: st}
 	if err := v.request(id, host, port); err != nil {
 		v.close()
 		return nil, err
@@ -88,39 +101,9 @@ func openV2(p *Profile, udp bool, host string, port int, mux bool) (*v2Conn, err
 	return v, nil
 }
 
-func (v *v2Conn) send(b []byte) error {
-	switch {
-	case v.st != nil:
-		return v.st.write(b)
-	case v.ws != nil:
-		return v.ws.write(b)
-	}
-	return v.tcp.send(b)
-}
-
-func (v *v2Conn) take(n int) ([]byte, error) {
-	switch {
-	case v.st != nil:
-		return v.st.readFull(n)
-	case v.ws != nil:
-		return v.ws.readFull(n)
-	}
-	return v.tcp.readFull(n)
-}
-
-func (v *v2Conn) close() {
-	v.closeOnce.Do(func() {
-		if v.st != nil {
-			v.st.close()
-		}
-		if v.ws != nil {
-			v.ws.close()
-		}
-		if v.tcp != nil {
-			v.tcp.close()
-		}
-	})
-}
+func (v *v2Conn) send(b []byte) error        { return v.st.write(b) }
+func (v *v2Conn) take(n int) ([]byte, error) { return v.st.readFull(n) }
+func (v *v2Conn) close()                     { v.closeOnce.Do(v.st.close) }
 
 func be32u(v uint32) []byte { return []byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)} }
 
@@ -289,13 +272,7 @@ func (v *v2Conn) readLocked() ([]byte, error) {
 		v.started = true
 	}
 	if !v.vmess && !v.udp {
-		switch {
-		case v.st != nil:
-			return v.st.readSome()
-		case v.ws != nil:
-			return v.ws.readSome()
-		}
-		return v.tcp.readSome(16384)
+		return v.st.readSome()
 	}
 	l, err := v.take(2)
 	if err != nil {
@@ -427,13 +404,9 @@ type xudpDgram struct {
 	at   int64 // ms, when the app sent it (uplink)
 }
 
-// openXudp: report(true) after the first answer, report(false) when the server closed before answering (no XUDP).
-func openXudp(p *Profile, globalID []byte, report func(bool)) (*xudpConn, error) {
-	v, err := openV2(p, false, "v1.mux.cool", 666, true)
-	if err != nil {
-		return nil, err
-	}
-	return &xudpConn{v: v, gid: globalID, first: true, born: time.Now(), report: report}, nil
+// newXudp: report(true) after the first answer, report(false) when the server closed before answering (no XUDP).
+func newXudp(v *v2Conn, globalID []byte, report func(bool)) *xudpConn {
+	return &xudpConn{v: v, gid: globalID, first: true, born: time.Now(), report: report}
 }
 
 func (x *xudpConn) reportOnce(ok bool) {

@@ -49,6 +49,28 @@ if fresh
   end
 end
 
+# ---- Control Center button + widget (AjkWidget), and the files it shares with the app and the tunnel
+WIDGET_MIN = '17.0'   # one-tap widgets need iOS 17, the Control Center button iOS 18; older iPhones just do not show them
+widget = proj.targets.find { |t| t.name == 'AjkWidget' }
+if widget.nil?
+  widget = proj.new_target(:app_extension, 'AjkWidget', :ios, WIDGET_MIN)
+  wg = proj.main_group.find_subpath('AjkWidget', true)
+  wg.set_source_tree('<group>'); wg.set_path('AjkWidget')
+  ui = wg.new_file('AjkWidget.swift')
+  wg.new_file('Info.plist'); wg.new_file('AjkWidget.entitlements')
+  sg = proj.main_group.find_subpath('Shared', true)
+  sg.set_source_tree('<group>'); sg.set_path('Shared')
+  names  = sg.new_file('VpnWidgets.swift')
+  toggle = sg.new_file('VpnToggle.swift')
+  shortcuts = proj.main_group['Runner'].new_file('VpnShortcuts.swift')
+  widget.add_file_references([ui, names, toggle])
+  runner.add_file_references([names, toggle, shortcuts])
+  ext.add_file_references([names])
+  embed = runner.copy_files_build_phases.find { |p| p.name == 'Embed App Extensions' } or abort('Embed App Extensions phase not found')
+  embed.add_file_reference(widget.product_reference).settings = { 'ATTRIBUTES' => ['RemoveHeadersOnCopy'] }
+  runner.add_dependency(widget)
+end
+
 # ---- migrate: the Swift core is gone (now gocore/, linked as Ajkcore.xcframework)
 [runner, ext].each do |t|
   t.source_build_phase.files.select { |f| f.file_ref && f.file_ref.real_path.to_s.include?('/Core/') }.each do |f|
@@ -85,7 +107,24 @@ ext.build_configurations.each do |c|
   s['CODE_SIGN_STYLE'] = 'Automatic'
   s['ENABLE_BITCODE'] = 'NO'
   s['DEAD_CODE_STRIPPING'] = 'YES'
-  s['OTHER_LDFLAGS'] = ['$(inherited)', '-lresolv']
+  s['OTHER_LDFLAGS'] = ['$(inherited)', '-lresolv', '-Wl,-weak_framework,WidgetKit']   # iOS 13 has no WidgetKit
+end
+widget.build_configurations.each do |c|
+  s = c.build_settings
+  s['PRODUCT_BUNDLE_IDENTIFIER'] = "#{base_id}.Widget"
+  s['INFOPLIST_FILE'] = 'AjkWidget/Info.plist'
+  s['CODE_SIGN_ENTITLEMENTS'] = 'AjkWidget/AjkWidget.entitlements'
+  s['SWIFT_VERSION'] = '5.0'
+  s['IPHONEOS_DEPLOYMENT_TARGET'] = WIDGET_MIN
+  s['TARGETED_DEVICE_FAMILY'] = '1,2'
+  s['SKIP_INSTALL'] = 'YES'
+  s['PRODUCT_NAME'] = '$(TARGET_NAME)'
+  s['MARKETING_VERSION'] = '1.4.0'
+  s['CURRENT_PROJECT_VERSION'] = '1'
+  s['LD_RUNPATH_SEARCH_PATHS'] = '$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks'
+  s['DEVELOPMENT_TEAM'] = team if team
+  s['CODE_SIGN_STYLE'] = 'Automatic'
+  s['ENABLE_BITCODE'] = 'NO'
 end
 runner.build_configurations.each do |c|
   s = c.build_settings
@@ -93,11 +132,11 @@ runner.build_configurations.each do |c|
   s['IPHONEOS_DEPLOYMENT_TARGET'] = IOS_MIN
   s['ENABLE_BITCODE'] = 'NO'
   ld = Array(s['OTHER_LDFLAGS'] || ['$(inherited)'])
-  s['OTHER_LDFLAGS'] = (ld + ['-lresolv']).uniq
+  s['OTHER_LDFLAGS'] = (ld + ['-lresolv', '-Wl,-weak_framework,WidgetKit', '-Wl,-weak_framework,AppIntents']).uniq
 end
 proj.build_configurations.each { |c| c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = IOS_MIN }
 
 proj.save
 puts(fresh ? "PacketTunnel added (bundle id #{ext_id}), Go core linked." : 'Project migrated to the Go core (Ajkcore.xcframework).')
-puts "Minimum iOS: #{IOS_MIN}. Open ios/Runner.xcworkspace, pick your Team for BOTH targets, and enable"
-puts "the 'Network Extensions' capability (Packet Tunnel) for both App IDs in your Apple Developer account."
+puts "Minimum iOS: #{IOS_MIN}. Open ios/Runner.xcworkspace, pick your Team for ALL THREE targets, and enable"
+puts "the 'Network Extensions' capability (Packet Tunnel) for the App IDs in your Apple Developer account."

@@ -555,7 +555,7 @@ class _HomeState extends State<HomePage> with WidgetsBindingObserver, TickerProv
     String meta;
     switch (st.status) {
       case VpnStatus.idle: meta = st.servers.isEmpty ? 'Import a server to start' : 'Tap a server, then connect';
-      case VpnStatus.connecting: meta = 'Handshaking with server';
+      case VpnStatus.connecting: meta = st.picking ? 'Finding the fastest server…' : 'Handshaking with server';
       case VpnStatus.connected:
         final d = st.connectedAt == null ? Duration.zero : DateTime.now().difference(st.connectedAt!);
         String two(int n) => n.toString().padLeft(2, '0');

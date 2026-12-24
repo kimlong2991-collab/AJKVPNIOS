@@ -10,8 +10,14 @@ class Native {
   static Stream<Map<dynamic, dynamic>> events() =>
       kIsWeb ? const Stream<Map<dynamic, dynamic>>.empty() : _e.receiveBroadcastStream().cast<Map<dynamic, dynamic>>();
 
-  static Future<void> connect(String configJson, String name) async =>
-      _m.invokeMethod('connect', {'config': configJson, 'name': name});
+  static Future<void> connect(String configJson, String name, {bool exact = false}) async =>
+      _m.invokeMethod('connect', {'config': configJson, 'name': name, 'exact': exact});
+
+  /// The chosen server goes into the saved VPN configuration: the Control Center button, the widget and Shortcuts use it.
+  static Future<void> prepare(String configJson, String name) async {
+    if (kIsWeb) return;
+    try { await _m.invokeMethod('prepare', {'config': configJson, 'name': name}); } catch (_) {}
+  }
 
   static Future<void> disconnect() async => _m.invokeMethod('disconnect');
 

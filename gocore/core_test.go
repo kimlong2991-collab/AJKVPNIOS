@@ -169,9 +169,16 @@ type srvWS struct {
 	r   *bufio.Reader
 	cur []byte
 	wmu sync.Mutex
+	raw bool      // no WebSocket frames (HTTPUpgrade, XHTTP)
+	out io.Writer // raw: where the answers go
 }
 
 func (w *srvWS) readFull(n int) ([]byte, error) {
+	if w.raw {
+		b := make([]byte, n)
+		_, err := io.ReadFull(w.r, b)
+		return b, err
+	}
 	out := make([]byte, 0, n)
 	for len(out) < n {
 		if len(w.cur) == 0 {
@@ -217,6 +224,12 @@ func (w *srvWS) readFull(n int) ([]byte, error) {
 }
 
 func (w *srvWS) write(b []byte) error {
+	if w.raw {
+		w.wmu.Lock()
+		defer w.wmu.Unlock()
+		_, err := w.out.Write(b)
+		return err
+	}
 	f := []byte{0x82}
 	switch n := len(b); {
 	case n < 126:

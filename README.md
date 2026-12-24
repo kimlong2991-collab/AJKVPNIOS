@@ -11,6 +11,33 @@ hourly subscription auto-update.
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
 
+## 1.4.26 - Smart connect (like Android 1.4.32)
+- Settings > Smart connect, off until turned on. "Connect" (app, Control Center, widget, Shortcuts) tests the servers, 6 at a time,
+  and takes the fastest one that works. The test is a web request through the server (`gocore/smart.go`), so a V2RAY server with
+  an ended account does not pass. DNS / DNS2 / VDNS only when nothing else works, one at a time (memory).
+- The app puts up to 30 servers into the VPN configuration; the extension chooses, so it also works while the app is closed.
+- A server that stops working is replaced while the VPN stays up (`Engine.switchTo`: same interface, new tunnels). When no server
+  answers, nothing is changed: then it is the phone's own internet.
+- A server tapped while connected is used exactly as tapped (start option "exact").
+
+## 1.4.25 - faster and steadier, games, one-tap connect, Control Center button (like Android 1.4.29 - 1.4.31)
+- **V2RAY TCP / WS / HTTPUpgrade / plain XHTTP**: ready connections (3 s old at most: Xray closes a silent one after 4 s).
+  On an 80 ms test link a new connection gets its first byte after 81 ms (was 160 - 330 ms). TLS sessions are resumed.
+- **AJK HTTPUpgrade** works on iOS now ("not supported yet" before): `gocore/upgrade.go`.
+- **Games**: AJK XHTTP uses 4 upload connections (121 -> 92 ms on the 80 ms link). A game's tunnel that breaks is replaced
+  at once by the flow itself; a failed attempt is retried 3 times instead of once per packet. Unanswered data is given up
+  after 8 s for games, 30 s for the rest (minutes before). hev `udp-new-timeout` 60 s.
+- **Stable**: nothing is cut any more because of silence alone: the server is asked first (`stallWatch`). A network update cuts
+  connections only when their address is really gone, and the last of several quick updates is no longer skipped.
+- **MTU 1420**, TCP segments 1380, DNS answers up to 1392. WARP keeps 1280.
+- HTTPS / SVCB lookups are answered "none" while QUIC is refused, so Safari goes to TCP at once.
+- **One tap**: the VPN comes up at once and the server is checked behind it (`Prepare` / `Verify` in `gocore/engine.go`); a dead
+  server ends it with the error. DNS / DNS2 / VDNS and WARP still wait for the server. Same server as last time: no
+  configuration is written again.
+- **Control Center button** (iOS 18), Home / Lock Screen widget (iOS 17), Shortcuts / Siri / Back Tap (iOS 16): new extension
+  `ios_overlay/AjkWidget`, shared code in `ios_overlay/Shared`. Bundle id `<app>.Widget`: when signing, it needs a profile like
+  the PacketTunnel one (Network Extensions). Settings > "Control Center button" explains how to add it.
+
 ## 1.4.24 - AnajakVPN and Water Festival themes (like Android)
 - **AnajakVPN**: black sky with drifting stars (faster while connecting), glass cards, gold title, glossy power button
   (red = off, amber = connecting, green = on), night sheets, menu icons in their own colours, font Dangrek (Khmer + Latin,

@@ -277,10 +277,11 @@ func TestXhttpGamePackets(t *testing.T) {
 	x.postLag = 600 * time.Millisecond
 	l := newMobileLink(t, addr, 10*time.Millisecond)
 	p := v2Profile("xhttp", l)
-	u, err := openXudp(&p, randBytes(8), func(bool) {})
+	v, err := openV2(&p, false, "v1.mux.cool", 666, true)
 	if err != nil {
 		t.Fatal(err)
 	}
+	u := newXudp(v, randBytes(8), func(bool) {})
 	defer u.close()
 	var worst time.Duration
 	for i := 0; i < 90; i++ {

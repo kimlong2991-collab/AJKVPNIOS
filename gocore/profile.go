@@ -204,6 +204,7 @@ type tunnelConfig struct {
 	Mux             bool     `json:"mux"`
 	MuxSessions     int      `json:"muxSessions"`
 	Quic            bool     `json:"quic"`
+	ServerID        string   `json:"serverId"`
 	Warp            bool     `json:"warp"` // Cloudflare WARP: phone -> server -> WARP (warp.go)
 }
 

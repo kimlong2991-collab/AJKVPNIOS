@@ -76,6 +76,9 @@ func openTCP(host string, port int, spec *tlsSpec, timeoutSec int) (*tcpConn, er
 	}
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
+		if rc, err := tc.SyscallConn(); err == nil {
+			_ = rc.Control(func(fd uintptr) { setDropTime(fd, connDropSec) })
+		}
 	}
 	t := &tcpConn{c: raw, raw: raw}
 	if spec != nil {
@@ -88,6 +91,7 @@ func openTCP(host string, port int, spec *tlsSpec, timeoutSec int) (*tcpConn, er
 			NextProtos:         spec.alpn,
 			CurvePreferences:   smallHelloCurves,
 			MinVersion:         tls.VersionTLS12,
+			ClientSessionCache: tlsSessions(h, port, sni, spec),
 		}
 		if sni != "" {
 			cfg.ServerName = sni // an IP literal is verified against the certificate's IP SANs and never sent as SNI
@@ -106,6 +110,57 @@ func openTCP(host string, port int, spec *tlsSpec, timeoutSec int) (*tcpConn, er
 	}
 	t.r = bufio.NewReaderSize(t.c, tcpReadBuf)
 	return t, nil
+}
+
+// TLS sessions per server: a resumed handshake needs no certificate (3-5 KB less on every connection, and one round trip
+// less with TLS 1.2). Kept apart by address, name, ALPN and "insecure", so a session is only used where it was made.
+var tlsSess = struct {
+	mu sync.Mutex
+	m  map[string]tls.ClientSessionCache
+}{m: map[string]tls.ClientSessionCache{}}
+
+func tlsSessions(host string, port int, sni string, spec *tlsSpec) tls.ClientSessionCache {
+	k := host + "|" + strconv.Itoa(port) + "|" + sni + "|" + strings.Join(spec.alpn, ",") + "|" + strconv.FormatBool(spec.insecure)
+	tlsSess.mu.Lock()
+	defer tlsSess.mu.Unlock()
+	c := tlsSess.m[k]
+	if c == nil {
+		if len(tlsSess.m) >= 8 {
+			tlsSess.m = map[string]tls.ClientSessionCache{}
+		}
+		c = tls.NewLRUClientSessionCache(4)
+		tlsSess.m[k] = c
+	}
+	return c
+}
+
+// peerClosed: has the server closed this idle connection already? Looks at the socket without taking anything from it.
+func (t *tcpConn) peerClosed() bool {
+	if t.closed.Load() {
+		return true
+	}
+	sc, ok := t.raw.(syscall.Conn)
+	if !ok {
+		return false
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return true
+	}
+	gone := false
+	if rc.Read(func(fd uintptr) bool {
+		var b [1]byte
+		n, _, err := syscall.Recvfrom(int(fd), b[:], syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
+		if err == nil {
+			gone = n == 0
+		} else {
+			gone = err != syscall.EAGAIN && err != syscall.EINTR
+		}
+		return true
+	}) != nil {
+		return true
+	}
+	return gone
 }
 
 func describeNetErr(err error) string {

@@ -112,14 +112,15 @@ jobs:
           require 'xcodeproj'
           project = Xcodeproj::Project.open('Runner.xcodeproj')
           expected = {
-            'Runner'       => 'com.ajkvpn.ajkvpn',
-            'PacketTunnel' => 'com.ajkvpn.ajkvpn.PacketTunnel'
+            'Runner'       => ['com.ajkvpn.ajkvpn', '13.0'],
+            'PacketTunnel' => ['com.ajkvpn.ajkvpn.PacketTunnel', '13.0'],
+            'AjkWidget'    => ['com.ajkvpn.ajkvpn.Widget', '17.0']    # Control Center button (iOS 18) + widget (iOS 17)
           }
-          expected.each do |name, bundle_id|
+          expected.each do |name, (bundle_id, min_ios)|
             target = project.targets.find { |t| t.name == name }
             abort "ERROR: #{name} target not found" unless target
             target.build_configurations.each do |c|
-              c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
+              c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = min_ios
               c.build_settings['PRODUCT_BUNDLE_IDENTIFIER']  = bundle_id
               c.build_settings['CODE_SIGNING_ALLOWED']       = 'NO'
               c.build_settings['CODE_SIGNING_REQUIRED']      = 'NO'
@@ -147,6 +148,11 @@ jobs:
           # the Go core is linked statically into both binaries
           if grep -aq "AJKVPNIOS/gocore" "$EXT/PacketTunnel"; then echo "Go core linked into PacketTunnel"; else echo "::warning::Go core not found in PacketTunnel binary"; fi
           if grep -aq "socks5 tunnel" "$EXT/PacketTunnel"; then echo "hev-socks5-tunnel linked into PacketTunnel"; else echo "::error::hev-socks5-tunnel not in PacketTunnel"; exit 1; fi
+          test -d "$APP/PlugIns/AjkWidget.appex" || { echo "::error::Control Center / widget extension missing"; exit 1; }
+          # iOS 13 / 14 have no Swift concurrency of their own: the app must bring it
+          if otool -L "$APP/Runner" | grep -q "@rpath/libswift_Concurrency"; then
+            test -f "$APP/Frameworks/libswift_Concurrency.dylib" || echo "::warning::libswift_Concurrency.dylib not embedded: the app would not open on iOS 13 / 14"
+          fi
           echo "Main app:      $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
           echo "VPN extension: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$EXT/Info.plist")"
 

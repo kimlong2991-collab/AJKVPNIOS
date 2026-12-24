@@ -13,6 +13,8 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
     private var timer: Timer?
     private var lastError: String?
     private var observer: NSObjectProtocol?
+    private var shownStatus: NEVPNStatus?
+    private var saving = false                          // a configuration is being written: wait, two writers get "stale"
 
     func register(_ messenger: FlutterBinaryMessenger) {
         FlutterMethodChannel(name: "ajk/vpn", binaryMessenger: messenger).setMethodCallHandler { [weak self] call, result in self?.handle(call, result) }
@@ -49,6 +51,7 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
     private func push() {
         guard let m = manager, let sink = sink else { return }
         let st = m.connection.status
+        if st != shownStatus { shownStatus = st; VpnWidgets.reload() }      // Control Center button and widget
         let base: [String: Any] = ["status": statusName(st)]
         if st == .connected {
             let deliver: ([String: Any]) -> Void = { ev in DispatchQueue.main.async { self.sink?(ev) } }   // shared singleton
@@ -75,6 +78,7 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
                         }
                         if let f = o["flows"] { ev["flows"] = f }
                         if let t = o["transport"] { ev["transport"] = t }
+                        if let id = o["server"] { ev["server"] = id }
                         DispatchQueue.main.async { self.ipcFails = 0; self.lastReplyAt = Date() }
                     }
                     _ = once(ev)
@@ -178,24 +182,70 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
         }
     }
 
-    private func connect(_ json: String, name: String, result: @escaping FlutterResult) {
+    /// Puts a configuration into the manager; false = it holds exactly this one already.
+    private func apply(_ m: NETunnelProviderManager, _ json: String, _ name: String) -> Bool {
+        let id = (Bundle.main.bundleIdentifier ?? "com.ajkvpn.kh") + ".PacketTunnel"
+        let title = name.isEmpty ? "AJKVPN" : name
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        if let p = m.protocolConfiguration as? NETunnelProviderProtocol, p.providerBundleIdentifier == id,
+           p.providerConfiguration?["config"] as? String == json, p.providerConfiguration?["build"] as? String == build,
+           m.localizedDescription == title { return false }
+        let proto = NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = id
+        proto.serverAddress = "AJKVPN"
+        proto.providerConfiguration = ["config": json, "build": build]
+        VpnBridge.applyTunnelOptions(proto, json)
+        m.protocolConfiguration = proto
+        m.localizedDescription = title
+        return true
+    }
+
+    private func connect(_ json: String, name: String, exact: Bool, tries: Int = 0, result: @escaping FlutterResult) {
+        if saving && tries < 30 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.connect(json, name: name, exact: exact, tries: tries + 1, result: result) }
+            return
+        }
         lastError = nil
         load { [weak self] m in
             guard let self = self, let m = m else { result(FlutterError(code: "vpn", message: "VPN unavailable", details: nil)); return }
-            let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = (Bundle.main.bundleIdentifier ?? "com.ajkvpn.kh") + ".PacketTunnel"
-            proto.serverAddress = "AJKVPN"
-            proto.providerConfiguration = ["config": json]
-            VpnBridge.applyTunnelOptions(proto, json)
-            m.protocolConfiguration = proto
-            m.localizedDescription = name.isEmpty ? "AJKVPN" : name
+            let start: () -> Void = {
+                // exact: a server tapped in the app, Smart connect does not choose another one
+                do { try m.connection.startVPNTunnel(options: exact ? ["exact": NSNumber(value: true)] : nil); result(true) }
+                catch { result(FlutterError(code: "vpn", message: error.localizedDescription, details: nil)) }
+            }
+            // same server and settings as last time: nothing to write, start at once
+            if !self.apply(m, json, name) && m.isEnabled { start(); return }
             m.isEnabled = true
             m.saveToPreferences { err in
                 if let e = err { result(FlutterError(code: "vpn", message: e.localizedDescription, details: nil)); return }
                 m.loadFromPreferences { err2 in
                     if let e = err2 { result(FlutterError(code: "vpn", message: e.localizedDescription, details: nil)); return }
-                    do { try m.connection.startVPNTunnel(); result(true) }
-                    catch { result(FlutterError(code: "vpn", message: error.localizedDescription, details: nil)) }
+                    start()
+                }
+            }
+        }
+    }
+
+    /// The server chosen in the app goes into the VPN configuration right away, so the Control Center button, the widget
+    /// and Shortcuts connect to it. Only when the user has allowed the VPN before (never a permission question from here),
+    /// and never while the VPN runs.
+    private func prepare(_ json: String, name: String, tries: Int = 0, result: @escaping FlutterResult) {
+        if saving { result(false); return }
+        if let st = manager?.connection.status, st == .disconnecting, tries < 10 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.prepare(json, name: name, tries: tries + 1, result: result) }
+            return
+        }
+        saving = true
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] list, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard let m = list?.first, [.disconnected, .invalid].contains(m.connection.status), self.apply(m, json, name) else {
+                    self.saving = false; result(false); return
+                }
+                m.saveToPreferences { err in
+                    m.loadFromPreferences { _ in
+                        DispatchQueue.main.async { self.saving = false; self.manager = m; VpnWidgets.reload(); result(err == nil) }
+                    }
                 }
             }
         }
@@ -228,7 +278,8 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
     private func handle(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
         let a = call.arguments as? [String: Any] ?? [:]
         switch call.method {
-        case "connect": connect(a["config"] as? String ?? "", name: a["name"] as? String ?? "", result: result)
+        case "connect": connect(a["config"] as? String ?? "", name: a["name"] as? String ?? "", exact: a["exact"] as? Bool ?? false, result: result)
+        case "prepare": prepare(a["config"] as? String ?? "", name: a["name"] as? String ?? "", result: result)
         case "disconnect": manager?.connection.stopVPNTunnel(); result(true)
         case "ping":
             guard let pj = a["profile"] as? String else { result(FlutterError(code: "ping", message: "bad profile", details: nil)); return }

@@ -295,6 +295,17 @@ func (s *v2XhttpStream) plainReader(chunked bool) {
 	s.inbox.finish(err)
 }
 
+// isAlive: a ready plain-HTTP session is still open (nothing has come or gone on it yet).
+func (s *v2XhttpStream) isAlive() bool {
+	s.mu.Lock()
+	cl := s.closed
+	s.mu.Unlock()
+	s.inbox.m.mu.Lock()
+	eof := s.inbox.eof
+	s.inbox.m.mu.Unlock()
+	return !cl && !eof
+}
+
 func (s *v2XhttpStream) readFull(n int) ([]byte, error) { return s.inbox.readFull(n) }
 func (s *v2XhttpStream) readSome() ([]byte, error)      { return s.inbox.readSome() }
 

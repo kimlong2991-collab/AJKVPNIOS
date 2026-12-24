@@ -15,6 +15,7 @@ type ajkClient struct {
 	p         Profile
 	mu        sync.Mutex
 	wsRefused bool
+	early     int // ready connections the server had closed before they were used, in a row
 	cc        int // 0 = server default, 1 = BBR, 2 = CUBIC
 
 	// pre-warmed pool: TCP (+TLS) + HTTP upgrade done before the first byte is needed
@@ -45,6 +46,13 @@ const (
 	poolTTL    = 9.0   // the server drops an idle un-authenticated socket after 15 s
 	poolTarget = 3     // WebSocket (XHTTP keeps 2: two sockets each, the extension has little memory)
 	poolActive = 120.0 // keep the pool topped up while a flow was opened in the last 2 minutes
+
+	// V2RAY: Xray closes a connection that sends no request within 4 s, so ready connections live 3 s and are replaced
+	// a little before that, and only while the phone is really in use.
+	v2PoolTTL    = 3.0
+	v2PoolRenew  = 1.8
+	v2PoolActive = 20.0
+	v2GameActive = 5.0 // a game is running: no steady handshakes beside it
 )
 
 func newClient(p Profile) *ajkClient {
@@ -65,7 +73,7 @@ func (c *ajkClient) setCongestion(id int) {
 
 func (c *ajkClient) muxable() bool {
 	p := &c.p
-	return !(p.isVayDns() || p.isSocks5() || p.Type == "v2ray" || p.Type == "httpupgrade")
+	return !(p.isVayDns() || p.isSocks5() || p.Type == "v2ray")
 }
 
 func (c *ajkClient) muxPool() *muxPool  { c.mu.Lock(); defer c.mu.Unlock(); return c.mux }
@@ -232,8 +240,12 @@ func (c *ajkClient) startKeeper() {
 	stop := make(chan struct{})
 	c.keeperStop = stop
 	c.mu.Unlock()
+	every := 2 * time.Second
+	if c.v2Pooled() {
+		every = 600 * time.Millisecond
+	}
 	go func() {
-		t := time.NewTicker(2 * time.Second)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			select {
@@ -267,25 +279,64 @@ func (c *ajkClient) maintain() {
 		c.p.h2.maintain()
 	}
 	c.purgeExpired()
-	if nowSec()-used < poolActive {
+	active := poolActive
+	if c.v2Pooled() {
+		active = v2PoolActive
+		if gameLive.Load() > 0 {
+			active = v2GameActive
+		}
+	}
+	if nowSec()-used < active {
 		c.refill()
 	}
 }
 
+// v2Pooled: V2RAY transports without HTTP/2 (those have their own pool, h2pool.go).
+func (c *ajkClient) v2Pooled() bool { return c.p.isV2() && !h2Poolable(&c.p) }
+
+func (c *ajkClient) ttl() float64 {
+	if c.v2Pooled() {
+		return v2PoolTTL
+	}
+	return poolTTL
+}
+
 func streamAlive(s stream) bool {
-	if x, ok := s.(*xhttpStream); ok {
+	switch x := s.(type) {
+	case *xhttpStream:
+		return x.isAlive()
+	case *wsStream:
+		return !x.c.peerClosed()
+	case *upgradeStream:
+		return !x.c.peerClosed()
+	case *tcpStream:
+		return !x.c.peerClosed()
+	case *v2XhttpStream:
 		return x.isAlive()
 	}
 	return true
 }
 
+// droppedEarly counts ready connections the server did not keep; a server that never does gets none for a while.
+// Caller holds mu.
+func (c *ajkClient) droppedEarly() {
+	c.early++
+	if c.early >= 6 {
+		c.early = 0
+		c.noFillUntil = nowSec() + 300
+	}
+}
+
 func (c *ajkClient) purgeExpired() {
-	t := nowSec()
+	t, ttl := nowSec(), c.ttl()
 	var dead []stream
 	c.mu.Lock()
 	kept := c.pool[:0]
 	for _, w := range c.pool {
-		if t-w.at > poolTTL || !streamAlive(w.s) {
+		if t-w.at > ttl {
+			dead = append(dead, w.s)
+		} else if !streamAlive(w.s) {
+			c.droppedEarly()
 			dead = append(dead, w.s)
 		} else {
 			kept = append(kept, w)
@@ -304,8 +355,14 @@ func (c *ajkClient) poolableLocked() bool {
 		return false
 	}
 	p := &c.p
-	if p.isVayDns() || p.isDnsLike() || p.isSocks5() || p.Type == "v2ray" || p.Type == "grpc" || p.Type == "httpupgrade" {
+	if p.isV2() {
+		return !h2Poolable(p)
+	}
+	if p.isVayDns() || p.isDnsLike() || p.isSocks5() || p.Type == "grpc" {
 		return false
+	}
+	if p.Type == "httpupgrade" {
+		return true
 	}
 	if p.Type == "ws" {
 		return !c.wsRefused
@@ -314,6 +371,15 @@ func (c *ajkClient) poolableLocked() bool {
 }
 
 func (c *ajkClient) openWarm() (stream, error) {
+	if c.p.isV2() {
+		if _, err := v2ID(&c.p); err != nil {
+			return nil, err
+		}
+		return openV2Transport(&c.p)
+	}
+	if c.p.Type == "httpupgrade" {
+		return openUpgrade(&c.p)
+	}
 	c.mu.Lock()
 	refused := c.wsRefused
 	c.mu.Unlock()
@@ -334,7 +400,15 @@ func (c *ajkClient) closePool() {
 	c.pool = nil
 	c.mu.Unlock()
 	for _, w := range all {
-		w.s.close()
+		go w.s.close() // all at once: on a dead network each close may wait
+	}
+}
+
+// dropWarm: the ready connections are probably dead (same server, same moment as one that just broke).
+func (c *ajkClient) dropWarm() {
+	c.closePool()
+	if c.p.h2 != nil {
+		c.p.h2.clear(false)
 	}
 }
 
@@ -344,18 +418,27 @@ func (c *ajkClient) takeWarm() stream {
 	var stale []stream
 	c.mu.Lock()
 	c.lastUse = t
+	ttl, newest := c.ttl(), c.v2Pooled()
 	for len(c.pool) > 0 {
-		w := c.pool[0]
-		c.pool = c.pool[1:]
-		if t-w.at <= poolTTL && streamAlive(w.s) {
-			got = w.s
-			break
+		i := 0
+		if newest { // the server's 4 s clock runs: the youngest has the most time left
+			i = len(c.pool) - 1
+		}
+		w := c.pool[i]
+		c.pool = append(c.pool[:i:i], c.pool[i+1:]...)
+		if t-w.at <= ttl {
+			if streamAlive(w.s) {
+				got = w.s
+				c.early = 0
+				break
+			}
+			c.droppedEarly()
 		}
 		stale = append(stale, w.s)
 	}
 	c.mu.Unlock()
 	for _, s := range stale {
-		s.close()
+		go s.close()
 	}
 	c.refill()
 	return got
@@ -368,13 +451,23 @@ func (c *ajkClient) refill() {
 		return
 	}
 	target := 2
-	if c.p.Type == "ws" && !c.wsRefused {
+	if (c.p.Type == "ws" && !c.wsRefused) || c.p.Type == "httpupgrade" || c.p.isV2() {
 		target = poolTarget
 	}
 	if gameLive.Load() > 0 {
 		target = 1 // a game is running: no handshake bursts beside it
 	}
-	n := target - len(c.pool) - c.filling
+	ready := len(c.pool)
+	if c.v2Pooled() { // one about to expire is replaced before it is gone
+		t := nowSec()
+		ready = 0
+		for _, w := range c.pool {
+			if t-w.at < v2PoolRenew {
+				ready++
+			}
+		}
+	}
+	n := target - ready - c.filling
 	if n <= 0 {
 		c.mu.Unlock()
 		return
@@ -406,19 +499,25 @@ func (c *ajkClient) refill() {
 	}
 }
 
-func (c *ajkClient) checkSupported() error {
-	if c.p.Type == "httpupgrade" {
-		return ajkErr(c.p.Type + " is not supported on iOS yet")
+// openV2 is one VLESS / VMess connection, on a ready transport when there is one: the request then goes out at once
+// instead of after TCP + TLS + WebSocket (3-4 round trips).
+func (c *ajkClient) openV2(udp bool, host string, port int, mux bool) (*v2Conn, error) {
+	c.mu.Lock()
+	use := c.poolOn && c.v2Pooled()
+	c.mu.Unlock()
+	if use {
+		if w, ok := c.takeWarm().(chunkStream); ok {
+			if v, err := openV2On(&c.p, w, udp, host, port, mux); err == nil {
+				return v, nil
+			} // closed in this moment: a new one
+		}
 	}
-	return nil
+	return openV2(&c.p, udp, host, port, mux)
 }
 
 func (c *ajkClient) openTCP(host string, port int) (tcpTunnel, error) {
-	if err := c.checkSupported(); err != nil {
-		return nil, err
-	}
 	if c.p.Type == "v2ray" {
-		v, err := openV2(&c.p, false, host, port, false)
+		v, err := c.openV2(false, host, port, false)
 		if err != nil {
 			return nil, err
 		}
@@ -453,7 +552,11 @@ func (c *ajkClient) openCone(globalID []byte) (*xudpConn, error) {
 	if !c.supportsCone() {
 		return nil, ajkErr("XUDP off")
 	}
-	return openXudp(&c.p, globalID, c.coneResult)
+	v, err := c.openV2(false, "v1.mux.cool", 666, true)
+	if err != nil {
+		return nil, err
+	}
+	return newXudp(v, globalID, c.coneResult), nil
 }
 
 // coneResult: a server that closes XUDP connections without ever answering does not support it (old v2ray): after
@@ -472,11 +575,8 @@ func (c *ajkClient) coneResult(ok bool) {
 }
 
 func (c *ajkClient) openUDP(host string, port int) (udpTunnel, error) {
-	if err := c.checkSupported(); err != nil {
-		return nil, err
-	}
 	if c.p.Type == "v2ray" {
-		v, err := openV2(&c.p, true, host, port, false)
+		v, err := c.openV2(true, host, port, false)
 		if err != nil {
 			return nil, err
 		}
@@ -539,7 +639,7 @@ func (c *ajkClient) transportInUse() string {
 	c.mu.Lock()
 	refused := c.wsRefused
 	c.mu.Unlock()
-	if p.isDnsLike() || p.isVayDns() || p.isSocks5() || p.Type == "v2ray" || p.Type == "grpc" {
+	if p.isDnsLike() || p.isVayDns() || p.isSocks5() || p.Type == "v2ray" || p.Type == "grpc" || p.Type == "httpupgrade" {
 		t = p.Type
 	} else if p.Type == "ws" && !refused {
 		t = "ws"
@@ -594,6 +694,8 @@ func (c *ajkClient) openStream() (stream, error) {
 		return newDnsStream(&dp)
 	case p.Type == "grpc":
 		return openGrpc(p)
+	case p.Type == "httpupgrade":
+		return openUpgrade(p)
 	}
 	c.mu.Lock()
 	refused := c.wsRefused
@@ -642,6 +744,33 @@ func (c *ajkClient) probe(host string, port int, timeout time.Duration) (int, er
 		return 0, ajkErr("Server closed the connection (wrong secret, path, or device clock?)")
 	}
 	return 0, ajkErr("Server did not answer in time (" + err.Error() + ")")
+}
+
+// check: does the server carry traffic right now? V2RAY servers do not say whether the login was right, so there an answer
+// from the internet is waited for (on a new connection).
+func (c *ajkClient) check(host string, timeout time.Duration) error {
+	if !c.p.isV2() {
+		_, err := c.probe(host, 443, timeout)
+		return err
+	}
+	_, err := withTimeout(timeout, nil, func() (int, error) {
+		v, err := openV2(&c.p, false, host, 80, false)
+		if err != nil {
+			return 0, err
+		}
+		defer v.close()
+		stop := time.AfterFunc(timeout, v.close)
+		defer stop.Stop()
+		if err := v.write([]byte("HEAD /generate_204 HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n")); err != nil {
+			return 0, err
+		}
+		d, err := v.read()
+		if err == nil && len(d) == 0 {
+			err = ajkErr("Server closed the connection (wrong UUID or path?)")
+		}
+		return 0, err
+	})
+	return err
 }
 
 // latency is what a speed test shows as "ping": the round trip on an OPEN connection, best of a few. The server is

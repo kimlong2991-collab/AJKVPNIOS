@@ -163,6 +163,6 @@ func (o *h2Pool) clear(off bool) {
 	}
 	o.mu.Unlock()
 	for _, w := range all {
-		w.h.close()
+		go w.h.close()
 	}
 }

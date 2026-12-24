@@ -14,7 +14,7 @@ import (
 // instantly while a refresh runs in the background; identical questions in flight are coalesced.
 const (
 	dnsPendingMs   = 8000
-	dnsMaxReply    = 1400
+	dnsMaxReply    = 1392  // tunnel MTU 1420 - 28: never a fragment
 	dnsMaxEntries  = 1500
 	dnsMinTTL      = 20
 	dnsMaxTTL      = 1800
@@ -26,6 +26,8 @@ const (
 	dnsSuspectMs   = 1200  // nothing came back at all for this long: probe the tunnel
 	dnsProbeFailMs = 1000  // probe unanswered for this long: tunnel is dead, rebuild it
 	dnsKeepaliveMs = 25000 // idle tunnel: tiny query so NAT / CDN / server never time it out
+	dnsKeepBusyMs  = 12000 // the same while the phone is in use: a dead tunnel is found before the next page needs it
+	dnsBusyMs      = 90000 // in use = a lookup within this time
 	dnsMaxTries    = 3
 )
 
@@ -88,6 +90,7 @@ type dnsProxy struct {
 	chans      map[uint32]*dnsChan
 	stopped    bool
 	cacheOn    bool
+	noSvcb     bool // set before traffic flows
 	cache      map[string]dnsCacheEntry
 	cacheOrder []string
 	flights    map[string]*dnsFlight
@@ -122,20 +125,19 @@ func (o *dnsProxy) query(cIP uint32, cPort int, dIP uint32, q []byte) {
 		return
 	}
 	if dnsIsAAAA(q) { // tunnel is IPv4-only: no AAAA, apps use A records
-		r := append([]byte(nil), q[:dnsQuestionEnd(q)]...)
-		r[2] = 0x80 | (q[2] & 0x01)
-		r[3] = 0x80 // RA=1, RCODE=0
-		for i := 6; i < 12; i++ {
-			r[i] = 0
-		}
-		r[4], r[5] = 0, 1
-		o.st.sendUDP(dIP, 53, cIP, cPort, r)
+		o.st.sendUDP(dIP, 53, cIP, cPort, dnsNoData(q))
 		return
 	}
 	// Apple on direct: Apple names (push included) are resolved outside the tunnel, so notifications never wait on
 	// it, and the answers' addresses are connected to directly. Off (zero-data users): through the tunnel like the rest.
 	if (o.st.direct.isOn() && dnsIsAppleDirect(q)) || (o.st.direct.chatIsOn() && dnsIsChatDirect(q)) {
 		o.direct(cIP, cPort, dIP, q)
+		return
+	}
+	// QUIC is refused in the tunnel: HTTPS / SVCB records only tell browsers to try it first (and Safari waits for this
+	// lookup before it connects). "No such record" at once: straight to TCP.
+	if o.noSvcb && dnsIsSvcb(q) {
+		o.st.sendUDP(dIP, 53, cIP, cPort, dnsNoData(q))
 		return
 	}
 	o.mu.Lock()
@@ -392,12 +394,33 @@ func dnsKeyOf(d []byte) string {
 	return strconv.Itoa(id) + ":" + string(d[start:end])
 }
 
-func dnsIsAAAA(d []byte) bool {
+func dnsIsAAAA(d []byte) bool { return dnsQType(d) == 28 }
+
+// dnsIsSvcb: SVCB (64) or HTTPS (65).
+func dnsIsSvcb(d []byte) bool { t := dnsQType(d); return t == 64 || t == 65 }
+
+// dnsQType: the type of a plain one-question query, -1 for anything else.
+func dnsQType(d []byte) int {
 	if len(d) < 17 || d[2]&0x80 != 0 || d[4] != 0 || d[5] != 1 {
-		return false
+		return -1
 	}
 	e := dnsQuestionEnd(d)
-	return e >= 4 && e <= len(d) && d[e-4] == 0 && d[e-3] == 28
+	if e < 16 || e > len(d) {
+		return -1
+	}
+	return u16(d, e-4)
+}
+
+// dnsNoData: "the name exists, it has no record of this type".
+func dnsNoData(q []byte) []byte {
+	r := append([]byte(nil), q[:dnsQuestionEnd(q)]...)
+	r[2] = 0x80 | (q[2] & 0x01)
+	r[3] = 0x80 // RA=1, RCODE=0
+	for i := 6; i < 12; i++ {
+		r[i] = 0
+	}
+	r[4], r[5] = 0, 1
+	return r
 }
 
 func dnsQuestionEnd(d []byte) int {
@@ -634,6 +657,7 @@ type dnsChan struct {
 	opening bool
 	lastRx  int64
 	lastTx  int64
+	lastAsk int64 // the last question of an app
 	queued  [][]byte
 	pending map[string]*dnsPending
 }
@@ -657,6 +681,9 @@ func (c *dnsChan) warm() {
 }
 
 func (c *dnsChan) query(cIP uint32, cPort int, q []byte, qk string) {
+	c.mu.Lock()
+	c.lastAsk = nowMs()
+	c.mu.Unlock()
 	c.submit(&dnsPending{ip: cIP, port: cPort, from: c.dIP, at: nowMs(), qk: qk, q: q, done: &doneFlag{}})
 }
 
@@ -768,6 +795,10 @@ func (c *dnsChan) tick(t int64) {
 	}
 	var probe *dnsPending
 	suspect := false
+	keep := int64(dnsKeepaliveMs)
+	if t-c.lastAsk < dnsBusyMs {
+		keep = dnsKeepBusyMs
+	}
 	for _, p := range c.pending {
 		if p.probe {
 			probe = p
@@ -784,7 +815,7 @@ func (c *dnsChan) tick(t int64) {
 		if c.lastRx < probe.sentAt && t-probe.sentAt >= dnsProbeFailMs {
 			dead = true
 		}
-	} else if suspect || (len(c.pending) == 0 && t-max64(c.lastRx, c.lastTx) >= dnsKeepaliveMs) {
+	} else if suspect || (len(c.pending) == 0 && t-max64(c.lastRx, c.lastTx) >= keep) {
 		needProbe = true
 	}
 	for _, p := range resend {

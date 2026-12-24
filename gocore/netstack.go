@@ -63,7 +63,12 @@ func newNetStack(sink func([]byte), up upstream) *netStack {
 	return s
 }
 
-func (s *netStack) setAllowQuic(on bool) { s.mu.Lock(); s.allowQuic = on; s.mu.Unlock() }
+func (s *netStack) setAllowQuic(on bool) {
+	s.mu.Lock()
+	s.allowQuic = on
+	s.mu.Unlock()
+	s.dns.noSvcb = !on
+}
 
 // setAppleDirect: "Apple on direct" (see appledirect.go).
 func (s *netStack) setAppleDirect(on bool) { s.direct.setOn(on) }
@@ -457,38 +462,157 @@ func (s *netStack) sendUDP(fromIP uint32, fromPort int, toIP uint32, toPort int,
 
 // ------------------------------------------------------------------ UDP flows
 
-// udpFlow is one game / voice UDP flow: app <-> udpTunnel. Closed after udpIdle without traffic.
-type udpFlow struct {
-	st   *netStack
-	key  flowKey
-	mu   sync.Mutex
-	used time.Time
-	in   chan udpItem
-	once sync.Once
-	done chan struct{}
+// udpCore is what every game / voice UDP flow has: a queue the app side never waits on, and a sender that opens the
+// tunnel, keeps it, and opens a new one when it broke in the middle of a game. Before, one failed connection attempt
+// ended the flow, and every following packet of the game started another attempt.
+type udpCore struct {
+	st     *netStack
+	key    flowKey
+	mu     sync.Mutex
+	used   time.Time
+	sentAt atomic.Int64 // ms, the app's last datagram
+	in     chan xudpDgram
+	once   sync.Once
+	done   chan struct{}
 }
 
-type udpItem struct {
-	d  []byte
-	at int64 // ms, when the app sent it
+func (f *udpCore) init(st *netStack, key flowKey) {
+	f.st, f.key, f.used = st, key, time.Now()
+	f.in, f.done = make(chan xudpDgram, 256), make(chan struct{})
 }
 
-func newUDPFlow(st *netStack, key flowKey) *udpFlow {
-	f := &udpFlow{st: st, key: key, used: time.Now(), in: make(chan udpItem, 256), done: make(chan struct{})}
-	go f.run()
-	return f
+func (f *udpCore) lastUsed() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.used }
+func (f *udpCore) touch()              { f.mu.Lock(); f.used = time.Now(); f.mu.Unlock() }
+
+// put queues one datagram (the newest 256 are kept, like a socket buffer).
+func (f *udpCore) put(g xudpDgram) {
+	f.touch()
+	g.at = nowMs()
+	f.sentAt.Store(g.at)
+	select {
+	case f.in <- g:
+	default:
+		select {
+		case <-f.in:
+		default:
+		}
+		select {
+		case f.in <- g:
+		default:
+		}
+	}
 }
 
-func (f *udpFlow) lastUsed() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.used }
-func (f *udpFlow) touch()              { f.mu.Lock(); f.used = time.Now(); f.mu.Unlock() }
+// udpLink is an open tunnel of a flow. recv returns nil at the end.
+type udpLink struct {
+	raw   any // for markRealtime
+	send  func(g xudpDgram) error
+	recv  func() (*xudpDgram, error)
+	close func()
+}
 
-func (f *udpFlow) run() {
-	defer f.close()
-	game := isGamePort(f.key.dport)
+const (
+	udpTries   = 3
+	udpAliveMs = 3000 // the app sent something this recently: a broken tunnel is replaced at once
+)
+
+func (f *udpCore) serve(game bool, open func() (*udpLink, error)) {
 	if game {
 		gameLive.Add(1)
 		defer gameLive.Add(-1)
 	}
+	var wait time.Duration
+	for fails := 0; fails < udpTries; {
+		if wait > 0 {
+			select {
+			case <-f.done:
+				return
+			case <-time.After(wait):
+			}
+		}
+		l, err := open()
+		if err != nil {
+			fails++
+			wait = time.Duration(fails) * 300 * time.Millisecond
+			continue
+		}
+		born := nowMs()
+		got := f.carry(l, game)
+		l.close()
+		select {
+		case <-f.done:
+			return
+		default:
+		}
+		if lived := nowMs() - born; lived > 5000 || (got && lived > 1000) {
+			fails, wait = 0, 0 // it worked: a new one now, a ready one when there is
+		} else {
+			// opened and gone at once: a ready connection that broke together with the last one. The others are no better.
+			fails++
+			wait = time.Duration(fails*fails) * 20 * time.Millisecond
+			if u, ok := f.st.up.(interface{ dropWarm() }); ok {
+				u.dropWarm()
+			}
+		}
+		if !game || nowMs()-f.sentAt.Load() > udpAliveMs {
+			return // quiet: the next datagram opens a new flow
+		}
+	}
+}
+
+// carry moves datagrams until the tunnel or the flow ends. true = something came back.
+func (f *udpCore) carry(l *udpLink, game bool) bool {
+	if game {
+		markRealtime(l.raw)
+	}
+	ready := nowMs() // waiting for the tunnel to open does not make a datagram old
+	ended := make(chan struct{})
+	var got atomic.Bool
+	go func() {
+		defer close(ended)
+		for {
+			r, err := l.recv()
+			if err != nil || r == nil {
+				return
+			}
+			got.Store(true)
+			f.touch()
+			f.st.addDown(len(r.data))
+			f.st.sendUDP(r.ip, r.port, f.key.sip, f.key.sport, r.data)
+		}
+	}()
+	for {
+		select {
+		case <-f.done:
+			return got.Load()
+		case <-ended:
+			return got.Load()
+		case g := <-f.in:
+			if game && nowMs()-max(g.at, ready) > gameStaleMs {
+				continue
+			}
+			if l.send(g) != nil {
+				return got.Load()
+			}
+			f.st.addUp(len(g.data))
+		}
+	}
+}
+
+// udpFlow is one UDP flow to one destination: app <-> udpTunnel. Closed after udpIdle without traffic.
+type udpFlow struct{ udpCore }
+
+func newUDPFlow(st *netStack, key flowKey) *udpFlow {
+	f := &udpFlow{}
+	f.init(st, key)
+	go func() {
+		defer f.close()
+		f.serve(isGamePort(key.dport), f.open)
+	}()
+	return f
+}
+
+func (f *udpFlow) open() (*udpLink, error) {
 	var t udpTunnel
 	var err error
 	if f.st.direct.has(f.key.dip) {
@@ -497,59 +621,20 @@ func (f *udpFlow) run() {
 		t, err = f.st.up.openUDP(ipString(f.key.dip), f.key.dport)
 	}
 	if err != nil {
-		return
+		return nil, err
 	}
-	defer t.close()
-	if game {
-		markRealtime(t)
-	}
-	ready := nowMs() // waiting for the tunnel to open does not make a datagram old
-	go func() {
-		for {
+	return &udpLink{raw: t, close: t.close,
+		send: func(g xudpDgram) error { return t.send(g.data) },
+		recv: func() (*xudpDgram, error) {
 			d, err := t.recv()
 			if err != nil || d == nil {
-				f.close()
-				return
+				return nil, err
 			}
-			f.touch()
-			f.st.addDown(len(d))
-			f.st.sendUDP(f.key.dip, f.key.dport, f.key.sip, f.key.sport, d)
-		}
-	}()
-	for {
-		select {
-		case <-f.done:
-			return
-		case it := <-f.in:
-			d := it.d
-			if game && nowMs()-max(it.at, ready) > gameStaleMs {
-				continue
-			}
-			if err := t.send(d); err != nil {
-				return
-			}
-			f.st.addUp(len(d))
-		}
-	}
+			return &xudpDgram{ip: f.key.dip, port: f.key.dport, data: d}, nil
+		}}, nil
 }
 
-// send queues one datagram (the newest 256 are kept, like a socket buffer).
-func (f *udpFlow) send(d []byte) {
-	f.touch()
-	it := udpItem{d, nowMs()}
-	select {
-	case f.in <- it:
-	default:
-		select {
-		case <-f.in:
-		default:
-		}
-		select {
-		case f.in <- it:
-		default:
-		}
-	}
-}
+func (f *udpFlow) send(d []byte) { f.put(xudpDgram{data: d}) }
 
 func (f *udpFlow) close() {
 	f.once.Do(func() {
@@ -559,81 +644,32 @@ func (f *udpFlow) close() {
 }
 
 // coneFlow is one app UDP socket through V2RAY XUDP (full cone): datagrams to any destination share one connection
-// and one source port at the server; answers go back from the address they came from.
-type coneFlow struct {
-	st   *netStack
-	key  flowKey
-	mu   sync.Mutex
-	used time.Time
-	in   chan xudpDgram
-	once sync.Once
-	done chan struct{}
-}
+// and one source port at the server; answers go back from the address they came from. A replaced connection carries the
+// same global id, so an Xray server keeps the port and the game does not notice.
+type coneFlow struct{ udpCore }
 
 func newConeFlow(st *netStack, key flowKey, gid []byte) *coneFlow {
-	c := &coneFlow{st: st, key: key, used: time.Now(), in: make(chan xudpDgram, 256), done: make(chan struct{})}
-	go c.run(gid)
+	c := &coneFlow{}
+	c.init(st, key)
+	go func() {
+		defer c.close()
+		c.serve(true, func() (*udpLink, error) {
+			if !st.up.supportsCone() { // found out meanwhile: the next datagram goes the other way
+				c.close()
+				return nil, ajkErr("XUDP off")
+			}
+			x, err := st.up.openCone(gid)
+			if err != nil {
+				return nil, err
+			}
+			return &udpLink{raw: x, close: x.close, recv: x.recv,
+				send: func(g xudpDgram) error { return x.send(g.ip, g.port, g.data) }}, nil
+		})
+	}()
 	return c
 }
 
-func (c *coneFlow) lastUsed() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.used }
-func (c *coneFlow) touch()              { c.mu.Lock(); c.used = time.Now(); c.mu.Unlock() }
-
-func (c *coneFlow) run(gid []byte) {
-	defer c.close()
-	gameLive.Add(1)
-	defer gameLive.Add(-1)
-	x, err := c.st.up.openCone(gid)
-	if err != nil {
-		return
-	}
-	defer x.close()
-	markRealtime(x)
-	ready := nowMs()
-	go func() {
-		for {
-			r, err := x.recv()
-			if err != nil || r == nil {
-				c.close()
-				return
-			}
-			c.touch()
-			c.st.addDown(len(r.data))
-			c.st.sendUDP(r.ip, r.port, c.key.sip, c.key.sport, r.data)
-		}
-	}()
-	for {
-		select {
-		case <-c.done:
-			return
-		case d := <-c.in:
-			if nowMs()-max(d.at, ready) > gameStaleMs {
-				continue
-			}
-			if err := x.send(d.ip, d.port, d.data); err != nil {
-				return
-			}
-			c.st.addUp(len(d.data))
-		}
-	}
-}
-
-func (c *coneFlow) send(ip uint32, port int, d []byte) {
-	c.touch()
-	g := xudpDgram{ip: ip, port: port, data: d, at: nowMs()}
-	select {
-	case c.in <- g:
-	default:
-		select {
-		case <-c.in:
-		default:
-		}
-		select {
-		case c.in <- g:
-		default:
-		}
-	}
-}
+func (c *coneFlow) send(ip uint32, port int, d []byte) { c.put(xudpDgram{ip: ip, port: port, data: d}) }
 
 func (c *coneFlow) close() {
 	c.once.Do(func() {

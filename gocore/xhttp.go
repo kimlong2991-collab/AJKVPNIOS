@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// xhttpStream is the AJK XHTTP client stream: downlink = one long chunked GET, uplink = ordered POSTs on a second
-// connection (ajk/transport.py).
+// xhttpStream is the AJK XHTTP client stream: downlink = one long chunked GET, uplink = numbered POSTs on other
+// connections (ajk/transport.py).
 type xhttpStream struct {
 	p    *Profile
 	base string
@@ -23,22 +23,61 @@ type xhttpStream struct {
 	err        error
 	closed     bool
 	upItems    [][]byte // nil = CLOSE marker
-	upDone     bool
+	upWorkers  int      // upload connections opened
+	upLive     int      // ... still running
+	upClosing  bool
+	upSeq      int
+	upBytes    int
+	low        bool // a game / voice flow
 	downConn   *tcpConn
-	upConn     *tcpConn
+	upConns    []*tcpConn
 	upUp       bool
 	downUp     bool
 	closeStart bool
 }
 
-const xhttpMaxBuf = 1 << 20
+const (
+	xhttpMaxBuf  = 1 << 20
+	xhttpMaxPost = 262144
+	// A POST waits for its answer, so one upload connection carries one POST per round trip and everything sent meanwhile
+	// waits up to a whole round trip. The server puts POSTs in order by their number, so several connections work together:
+	// all of them at once for a game, more only for a real upload.
+	xhttpUpGame = 4
+	xhttpUpBulk = 3
+	xhttpWideAt = 24 << 10
+)
 
 func newXhttp(p *Profile) *xhttpStream {
 	b := strings.TrimRight(p.Path, "/")
 	x := &xhttpStream{p: p, base: b, sid: hex.EncodeToString(randBytes(8))}
+	x.upWorkers, x.upLive = 1, 1
 	go x.downLoop()
-	go x.upLoop()
+	go x.upLoop(true)
 	return x
+}
+
+// widenLocked opens upload connections up to n (caller holds m.mu).
+func (x *xhttpStream) widenLocked(n int) {
+	for x.upWorkers < n && !x.closed && !x.closeStart && !x.upClosing && x.err == nil {
+		x.upWorkers++
+		x.upLive++
+		go x.upLoop(false)
+	}
+}
+
+// lowLatency: this stream carries a game (markRealtime).
+func (x *xhttpStream) lowLatency() {
+	x.m.mu.Lock()
+	x.low = true
+	x.widenLocked(xhttpUpGame)
+	cs := append([]*tcpConn(nil), x.upConns...)
+	if x.downConn != nil {
+		cs = append(cs, x.downConn)
+	}
+	x.m.mu.Unlock()
+	for _, c := range cs {
+		markRealtimeConn(c.raw)
+	}
 }
 
 func (x *xhttpStream) fail(e error) {
@@ -71,7 +110,12 @@ func (x *xhttpStream) downLoop() {
 		}
 		x.m.mu.Lock()
 		x.downUp = true
+		low := x.low
+		x.m.broadcastLocked()
 		x.m.mu.Unlock()
+		if low {
+			markRealtimeConn(s.raw)
+		}
 		var head string
 		if err := s.withDeadline(15, func() (e error) { head, e = s.readHead(); return }); err != nil {
 			return err
@@ -136,65 +180,93 @@ func (x *xhttpStream) put(d []byte) {
 	x.m.mu.Unlock()
 }
 
-// nextUp returns the next uplink item; ok=false means CLOSE.
-func (x *xhttpStream) nextUp() ([]byte, bool) {
+// nextPost: the next upload body (everything that waits, up to 256 KB) and its number; ok=false = closing.
+func (x *xhttpStream) nextPost() (data []byte, seq int, ok bool) {
 	x.m.mu.Lock()
 	defer x.m.mu.Unlock()
-	x.m.waitLocked(func() bool { return len(x.upItems) > 0 || x.closed }, time.Time{})
-	if len(x.upItems) == 0 {
-		return nil, false
+	x.m.waitLocked(func() bool { return len(x.upItems) > 0 || x.closed || x.upClosing }, time.Time{})
+	if x.upClosing || len(x.upItems) == 0 {
+		return nil, 0, false
 	}
-	it := x.upItems[0]
+	data = x.upItems[0]
 	x.upItems = x.upItems[1:]
+	if data == nil {
+		x.upClosing = true
+		x.m.broadcastLocked()
+		return nil, 0, false
+	}
+	for len(x.upItems) > 0 && x.upItems[0] != nil && len(data)+len(x.upItems[0]) <= xhttpMaxPost {
+		data = append(data, x.upItems[0]...) // write() made its own copy: this one is ours
+		x.upItems = x.upItems[1:]
+	}
+	seq = x.upSeq
+	x.upSeq++
 	x.m.broadcastLocked()
-	return it, it != nil
+	return data, seq, true
 }
 
-func (x *xhttpStream) upLoop() {
+// upDial opens an upload connection and registers it; nil, nil when the stream was closed meanwhile.
+func (x *xhttpStream) upDial(old *tcpConn) (*tcpConn, error) {
+	if old != nil {
+		old.close()
+	}
+	s, err := transportConnect(x.p)
+	if err != nil {
+		return nil, err
+	}
+	x.m.mu.Lock()
+	cl, low := x.closed, x.low
+	kept := x.upConns[:0]
+	for _, c := range x.upConns {
+		if c != old {
+			kept = append(kept, c)
+		}
+	}
+	x.upConns = append(kept, s)
+	x.m.mu.Unlock()
+	if cl {
+		s.close()
+		return nil, nil
+	}
+	if low {
+		markRealtimeConn(s.raw)
+	}
+	return s, nil
+}
+
+func (x *xhttpStream) upLoop(first bool) {
 	defer func() {
 		x.m.mu.Lock()
-		x.upDone = true
+		x.upLive--
 		x.m.broadcastLocked()
 		x.m.mu.Unlock()
 	}()
 	err := func() error {
-		s, err := transportConnect(x.p)
+		s, err := x.upDial(nil)
 		if err != nil {
+			if !first { // an extra connection that did not open: the others carry on
+				return nil
+			}
 			return err
 		}
-		x.m.mu.Lock()
-		cl := x.closed
-		x.upConn = s
-		if !cl {
-			x.upUp = true
-		}
-		x.m.mu.Unlock()
-		if cl {
-			s.close()
+		if s == nil {
 			return nil
 		}
-		seq := 0
-		closing := false
-		for !closing {
-			data, ok := x.nextUp()
+		if first {
+			x.m.mu.Lock()
+			x.upUp = true
+			x.m.broadcastLocked()
+			x.m.mu.Unlock()
+		}
+		for {
+			data, seq, ok := x.nextPost()
 			if !ok {
-				break
+				return nil
 			}
-			// coalesce what is already queued (max 256 KB per POST)
-			if len(data) < 262144 {
-				x.m.mu.Lock()
-				data = append([]byte(nil), data...)
-				for len(data) < 262144 && len(x.upItems) > 0 {
-					nxt := x.upItems[0]
-					x.upItems = x.upItems[1:]
-					if nxt == nil {
-						closing = true
-						break
-					}
-					data = append(data, nxt...)
+			if s.peerClosed() { // idle too long for the server / CDN: before, this ended the whole stream
+				if s, err = x.upDial(s); err != nil || s == nil {
+					return err
 				}
-				x.m.broadcastLocked()
-				x.m.mu.Unlock()
 			}
 			req := latin1Bytes("POST " + x.base + "/" + x.sid + "/" + strconv.Itoa(seq) + " HTTP/1.1\r\nHost: " + x.p.hostHeader() + "\r\n" +
 				"Content-Type: application/octet-stream\r\nContent-Length: " + strconv.Itoa(len(data)) + "\r\n\r\n")
@@ -202,7 +274,6 @@ func (x *xhttpStream) upLoop() {
 			if err := s.send(req); err != nil {
 				return err
 			}
-			seq++
 			var h string
 			if err := s.withDeadline(20, func() (e error) { h, e = s.readHead(); return }); err != nil { // a dead path hung for a minute
 				return err
@@ -216,7 +287,6 @@ func (x *xhttpStream) upLoop() {
 				}
 			}
 		}
-		return nil
 	}()
 	if err != nil {
 		x.m.mu.Lock()
@@ -292,6 +362,11 @@ func (x *xhttpStream) write(b []byte) error {
 		return ajkErr("stream closed")
 	}
 	x.upItems = append(x.upItems, append([]byte(nil), b...))
+	if x.upBytes < xhttpWideAt {
+		if x.upBytes += len(b); x.upBytes >= xhttpWideAt { // a photo / video goes up: more connections, together
+			x.widenLocked(xhttpUpBulk)
+		}
+	}
 	x.m.broadcastLocked()
 	return nil
 }
@@ -308,16 +383,16 @@ func (x *xhttpStream) close() {
 	x.m.mu.Unlock()
 	go func() {
 		x.m.mu.Lock()
-		x.m.waitLocked(func() bool { return x.upDone }, time.Now().Add(3*time.Second))
+		x.m.waitLocked(func() bool { return x.upLive == 0 }, time.Now().Add(3*time.Second))
 		x.closed = true
 		x.eof = true
-		d, u := x.downConn, x.upConn
+		d, us := x.downConn, x.upConns
 		x.m.broadcastLocked()
 		x.m.mu.Unlock()
 		if d != nil {
 			d.close()
 		}
-		if u != nil {
+		for _, u := range us {
 			u.close()
 		}
 	}()

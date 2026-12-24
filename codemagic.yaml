@@ -96,16 +96,17 @@ workflows:
           project = Xcodeproj::Project.open('Runner.xcodeproj')
 
           expected = {
-            'Runner' => 'com.ajkvpn.ajkvpn',
-            'PacketTunnel' => 'com.ajkvpn.ajkvpn.PacketTunnel'
+            'Runner' => ['com.ajkvpn.ajkvpn', '13.0'],
+            'PacketTunnel' => ['com.ajkvpn.ajkvpn.PacketTunnel', '13.0'],
+            'AjkWidget' => ['com.ajkvpn.ajkvpn.Widget', '17.0']
           }
 
-          expected.each do |target_name, bundle_id|
+          expected.each do |target_name, (bundle_id, min_ios)|
             target = project.targets.find { |t| t.name == target_name }
             abort "ERROR: #{target_name} target not found" unless target
 
             target.build_configurations.each do |config|
-              config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
+              config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = min_ios
               config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = bundle_id
               config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
               config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
@@ -142,6 +143,7 @@ workflows:
           EXT="$APP/PlugIns/PacketTunnel.appex"
 
           test -d "$EXT"
+          test -d "$APP/PlugIns/AjkWidget.appex"
 
           # the packet engine is linked statically: without it the VPN connects but carries no traffic
           if grep -aq "socks5 tunnel" "$EXT/PacketTunnel"; then

@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,7 +19,7 @@ import (
 // Swift side: ios_overlay/PacketTunnel/PacketTunnelProvider.swift (the VPN) and ios_overlay/Runner/VpnBridge.swift (ping).
 
 // Version of the Go core (shown in logs).
-const Version = "1.4.0-go"
+const Version = "1.4.26-go"
 
 // PacketFlow is implemented in Swift by the packet tunnel provider. WritePackets receives a batch of IPv4 packets
 // for the device, each one prefixed with its length (2 bytes, big endian). The batch is only valid during the call.
@@ -38,6 +39,11 @@ type Engine struct {
 	appleOK bool // Apple push / chat servers answer on the real network (directcheck.go)
 	chatOK  bool
 	pinned  []uint32 // the VPN server's IPv4 addresses: always direct (see directSet.pinned)
+	smart   []smartServer // Smart connect's servers (smart.go); empty = off
+	bad     map[string]time.Time
+	stopped atomic.Bool
+	serverID string // the app's id of the server in use
+	up      switchUp
 	warp    *warpPlane // Cloudflare WARP on: the device's packets go into WireGuard instead of the network stack
 	warpV4  string
 	outMu   sync.Mutex
@@ -68,7 +74,7 @@ func NewEngine(configJSON string, flow PacketFlow) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{cfg: cfg, flow: flow, outWake: make(chan struct{}, 1), stopOut: make(chan struct{})}, nil
+	return &Engine{cfg: cfg, smart: decodeSmart(configJSON), bad: map[string]time.Time{}, serverID: cfg.ServerID, flow: flow, outWake: make(chan struct{}, 1), stopOut: make(chan struct{})}, nil
 }
 
 // DnsServers is the comma separated list of IPv4 resolvers for the tunnel settings.
@@ -101,11 +107,11 @@ func (e *Engine) ChatDirect() bool {
 }
 
 // ServerName is the profile's display name.
-func (e *Engine) ServerName() string { return e.cfg.Profile.Name }
+func (e *Engine) ServerName() string { return e.profile().Name }
 
 // hide replaces the server address in messages of a locked profile.
 func (e *Engine) hide(msg string) string {
-	p := &e.cfg.Profile
+	p := e.profile()
 	if !p.Lock {
 		return msg
 	}
@@ -134,6 +140,13 @@ func (e *Engine) Connect() error {
 		close(checked)
 	}()
 	err := e.connect()
+	for i := 0; err != nil && e.smartOn() && i < 3 && !e.stopped.Load(); i++ { // Smart connect: the next one
+		e.markBad()
+		if e.Pick() != nil {
+			break
+		}
+		err = e.connect()
+	}
 	<-checked
 	if err != nil {
 		return ajkErr(e.hide(err.Error()))
@@ -141,19 +154,29 @@ func (e *Engine) Connect() error {
 	return nil
 }
 
-func (e *Engine) connect() error {
+// newSession checks the profile and makes its client.
+func (e *Engine) newSession(p Profile) (*ajkClient, error) {
 	cfg := e.cfg
-	p := cfg.Profile
 	if p.Notice {
-		return ajkErr("Subscription expired - renew it, then update the subscription")
+		return nil, ajkErr("Subscription expired - renew it, then update the subscription")
 	}
 	if p.Exp > 0 && time.Now().Unix() >= p.Exp {
-		return ajkErr("This server has expired")
+		return nil, ajkErr("This server has expired")
 	}
 	setDevice(cfg.DeviceID, cfg.DeviceName)
 	c := newClient(p)
 	c.setCongestion(cfg.Congestion)
 	c.setMux(cfg.Mux, cfg.MuxSessions) // XTCP / XUDP: app connections share a few warm tunnels
+	return c, nil
+}
+
+func (e *Engine) connect() error {
+	cfg := e.cfg
+	p := e.profile()
+	c, err := e.newSession(p)
+	if err != nil {
+		return err
+	}
 	// AJK / VMess logins carry the time: an iPhone whose clock is off by more than 2 minutes was refused silently.
 	if p.needsClock() {
 		clockSync(false, 3*time.Second)
@@ -178,18 +201,125 @@ func (e *Engine) connect() error {
 			return ajkErr(err.Error() + hint)
 		}
 	}
+	e.mu.Lock()
 	e.client = c
 	e.pinned = serverAddrs(&p, cfg.DNS)
+	e.mu.Unlock()
 	if cfg.Warp {
 		w, d, err := startWarp(c, e.emit)
 		if err != nil {
+			e.mu.Lock()
 			e.client = nil
+			e.mu.Unlock()
 			c.shutdown()
 			return err
 		}
+		e.mu.Lock()
 		e.warp, e.warpV4 = w, d.V4
+		e.mu.Unlock()
 	}
 	return nil
+}
+
+// FastStart: this server can use Prepare + Verify (the VPN is up at once and the server is checked behind it, like
+// v2rayNG). DNS tunnels need their login first and WARP its address: those use Connect.
+func (e *Engine) FastStart() bool {
+	p := e.profile()
+	return !e.cfg.Warp && !p.isDnsLike() && !p.isVayDns()
+}
+
+const (
+	prepareWait = 3 * time.Second        // most time for looking up a server given by name
+	directWait  = 800 * time.Millisecond // ... for "can this network reach Apple without the VPN"
+	clockWait   = 500 * time.Millisecond // ... for the real time (a wrong clock is corrected by Verify anyway)
+)
+
+// Prepare is the short half of Connect: everything the tunnel settings need, no waiting for the server itself.
+func (e *Engine) Prepare() error {
+	p := e.profile()
+	c, err := e.newSession(p)
+	if err != nil {
+		return ajkErr(e.hide(err.Error()))
+	}
+	addrs := make(chan []uint32, 1)
+	go func() {
+		h := stripBrackets(strings.TrimSpace(p.Address))
+		if p.hasProxy() {
+			h = stripBrackets(p.proxyHost())
+		}
+		if parseIPv4(h) == nil && !strings.Contains(h, ":") {
+			go resolveHost(h) // the address the first connection needs: looked up before the tunnel takes the phone's DNS
+		}
+		addrs <- serverAddrs(&p, e.cfg.DNS)
+	}()
+	type direct struct{ apple, chat bool }
+	dir := make(chan direct, 1)
+	go func() {
+		a, ch := checkDirect(!e.cfg.IncludeApns, e.cfg.ChatDirect, directCheckTime)
+		dir <- direct{a, ch}
+	}()
+	if p.needsClock() {
+		clockSync(false, clockWait)
+	}
+	var pinned []uint32
+	select {
+	case pinned = <-addrs:
+	case <-time.After(prepareWait):
+	}
+	var d direct // no answer yet = through the tunnel; the provider asks again right after the start (DirectPending)
+	select {
+	case d = <-dir:
+	case <-time.After(directWait):
+	}
+	e.mu.Lock()
+	e.client, e.pinned, e.appleOK, e.chatOK = c, pinned, d.apple, d.chat
+	e.mu.Unlock()
+	return nil
+}
+
+// Verify is the other half, run while the VPN is already up: does the server really carry traffic? Three tries (a radio
+// waking up, a clock that is off); an error ends the VPN, so "connected" never stays on for a dead server. nil also when
+// the VPN was stopped meanwhile.
+func (e *Engine) Verify() error {
+	e.mu.Lock()
+	c, st := e.client, e.stack
+	e.mu.Unlock()
+	if c == nil || st == nil {
+		return nil
+	}
+	p := e.profile()
+	var last error
+	for i, host := range []string{"1.1.1.1", "www.google.com", "1.1.1.1"} {
+		if i > 0 {
+			if p.needsClock() && !clockSynced() {
+				clockSync(true, 3*time.Second)
+			}
+			time.Sleep(400 * time.Millisecond)
+		}
+		if last = c.check(host, 8*time.Second); last == nil {
+			return nil
+		}
+		e.mu.Lock()
+		here := e.running && e.client == c
+		e.mu.Unlock()
+		if !here || st.downBytes.Load() > 0 { // stopped, or apps are already receiving through it
+			return nil
+		}
+	}
+	if e.smartOn() { // Smart connect: the VPN stays up and moves to a server that works
+		e.markBad()
+		if s := e.findBest(); s != nil && e.switchTo(s) {
+			return nil
+		}
+		if e.stopped.Load() {
+			return nil
+		}
+	}
+	hint := ""
+	if p.needsClock() {
+		hint = clockHint()
+	}
+	return ajkErr(e.hide(last.Error() + hint))
 }
 
 // WarpOn: Cloudflare WARP carries this session (the tunnel then uses TunAddress / TunMtu / WARP's DNS, no hev).
@@ -319,7 +449,8 @@ func (e *Engine) Start() {
 		e.client.enablePool(true)
 		return
 	}
-	st := newNetStack(e.emit, e.client)
+	e.up.cur.Store(e.client)
+	st := newNetStack(e.emit, &e.up)
 	st.setDNSCache(e.cfg.DNSCache)
 	st.setAllowQuic(e.cfg.Quic) // QUIC / HTTP3 through the tunnel (XUDP) instead of dropping it
 	st.setAppleDirect(!e.cfg.IncludeApns && e.appleOK) // "Apple on direct" = Apple's push network NOT through the tunnel
@@ -443,11 +574,12 @@ func (e *Engine) NetworkChanged() {
 }
 
 // stallWatch: recovery when iOS reports no path change (a carrier re-attach, 4G <-> 5G, a call on some networks).
-// Every 2 s: when nothing came back for 15 s while apps only trickled out retries (4-64 KB: lookups, connection
-// attempts), the path is dead and the tunnels are rebuilt as on a network change. A real upload is never cut.
+// Every 2 s: when nothing came back for 8 s while apps kept sending, the server is asked on a new connection. It answers:
+// nothing is cut (a slow website, a one-way upload), only the DNS tunnels are checked. No answer twice: the path is dead
+// and the tunnels are rebuilt as on a network change. Before, 15 s of silence alone cut every connection.
 func (e *Engine) stallWatch(st *netStack) {
 	var lastUp, lastDown, upAtStall int64 = -1, -1, 0
-	var since time.Time
+	var since, quiet time.Time
 	for {
 		time.Sleep(2 * time.Second)
 		e.mu.Lock()
@@ -461,9 +593,24 @@ func (e *Engine) stallWatch(st *netStack) {
 		if lastDown >= 0 && down == lastDown && up > lastUp {
 			if since.IsZero() {
 				since, upAtStall = now, lastUp
-			} else if now.Sub(since) >= 15*time.Second && up-upAtStall >= 4<<10 && up-upAtStall <= 64<<10 {
+			} else if now.Sub(since) >= 8*time.Second && up-upAtStall >= 2<<10 && now.After(quiet) {
 				since = time.Time{}
-				e.NetworkChanged()
+				quiet = now.Add(30 * time.Second)
+				e.mu.Lock()
+				c := e.client
+				e.mu.Unlock()
+				if c == nil {
+					return
+				}
+				if c.check("1.1.1.1", 5*time.Second) != nil && st.downBytes.Load() == down &&
+					c.check("www.google.com", 6*time.Second) != nil && st.downBytes.Load() == down {
+					e.NetworkChanged()
+					if e.smartOn() {
+						e.replaceDead(c, &quiet)
+					}
+				} else {
+					c.checkNow()
+				}
 			}
 		} else if down != lastDown {
 			since = time.Time{}
@@ -478,6 +625,7 @@ func (e *Engine) CheckNow() {
 	c, on := e.client, e.running
 	e.mu.Unlock()
 	if on {
+		c.dropWarm() // ready connections from before the drop: new ones cost nothing yet, a dead one would
 		c.checkNow()
 	}
 }
@@ -486,8 +634,12 @@ func (e *Engine) CheckNow() {
 func (e *Engine) Stats() string {
 	e.mu.Lock()
 	st, c, w := e.stack, e.client, e.warp
+	id := e.serverID
 	e.mu.Unlock()
 	o := map[string]any{"up": 0, "down": 0, "flows": 0}
+	if id != "" {
+		o["server"] = id // Smart connect may have chosen another one than the app
+	}
 	if w != nil {
 		o["up"] = w.upBytes.Load()
 		o["down"] = w.downBytes.Load()
@@ -511,6 +663,7 @@ func (e *Engine) Stats() string {
 
 // Stop ends the session (stopTunnel). Safe to call more than once.
 func (e *Engine) Stop() {
+	e.stopped.Store(true)
 	e.mu.Lock()
 	was := e.running
 	e.running = false

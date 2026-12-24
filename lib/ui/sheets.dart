@@ -210,10 +210,10 @@ const _ccOpts = [
 ];
 
 class _SettingsState extends State<SettingsSheet> {
-  late bool dnsOn, cache, all, local, apns, warp; late int cc;
+  late bool dnsOn, cache, all, local, apns, warp, smart; late int cc;
   late final d1 = TextEditingController(text: widget.st.dns1), d2 = TextEditingController(text: widget.st.dns2);
   @override
-  void initState() { super.initState(); final s = widget.st; dnsOn = s.dnsOn; cache = s.dnsCache; all = s.includeAll; local = s.includeLocal; apns = s.includeApns; cc = s.congestion; warp = s.warp;
+  void initState() { super.initState(); final s = widget.st; dnsOn = s.dnsOn; cache = s.dnsCache; all = s.includeAll; local = s.includeLocal; apns = s.includeApns; cc = s.congestion; warp = s.warp; smart = s.smartConnect;
   }
 
   @override
@@ -221,6 +221,7 @@ class _SettingsState extends State<SettingsSheet> {
     final p = c.pal;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       sheetTitle(c, 'Settings'),
+      ToggleRow('Smart connect', smart ? 'On · connects to the fastest working server, changes it when it stops' : 'Off · connects to the server you select', smart, (v) => setState(() => smart = v)),
       ToggleRow('DNS', dnsOn ? 'Custom DNS servers are used' : 'Off · system DNS', dnsOn, (v) => setState(() => dnsOn = v)),
       if (dnsOn) ...[
         Padding(padding: const EdgeInsets.only(top: 10), child: Text(L.t('Custom DNS server'), style: TextStyle(color: p.mut, fontSize: 12))),
@@ -241,6 +242,11 @@ class _SettingsState extends State<SettingsSheet> {
       ToggleRow('Include APNs', apns ? 'App notifications come through the VPN' : 'Off · notifications use your own network', apns, (v) => setState(() => apns = v)),
       // phone -> your server -> Cloudflare WARP (used from the next connect)
       ToggleRow('Cloudflare WARP', warp ? "On · websites see a Cloudflare IP, higher ping. Cloudflare's terms apply" : "Off · websites see your server's IP", warp, (v) => setState(() => warp = v)),
+      RowCard(onTap: () => showSheet(c, (_) => const QuickButtonSheet()),
+          child: Row(children: [Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(L.t('Control Center button'), style: TextStyle(color: p.tx, fontSize: 15, fontWeight: FontWeight.bold)),
+            Text(L.t('Connect and disconnect without opening the app'), style: TextStyle(color: p.mut, fontSize: 12)),
+          ])), Icon(Icons.chevron_right, size: 20, color: p.mut)])),
       RowCard(onTap: () { Clipboard.setData(ClipboardData(text: widget.st.deviceUuid)); Toaster.show(c, 'HWID copied'); },
           child: Row(children: [Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(L.t('Device ID (HWID)'), style: TextStyle(color: p.tx, fontSize: 15, fontWeight: FontWeight.bold)),
@@ -251,7 +257,7 @@ class _SettingsState extends State<SettingsSheet> {
         Expanded(child: GradButton('Cancel', () => Navigator.pop(c), ghost: true)), const SizedBox(width: 10),
         Expanded(child: GradButton('Save', () {
           final s = widget.st;
-          s.dnsOn = dnsOn; s.dns1 = d1.text.trim(); s.dns2 = d2.text.trim(); s.dnsCache = cache; s.includeAll = all && AppStore.canIncludeAll; s.includeLocal = local && AppStore.canIncludeLocal; s.includeApns = apns; s.congestion = cc; s.warp = warp;
+          s.dnsOn = dnsOn; s.dns1 = d1.text.trim(); s.dns2 = d2.text.trim(); s.dnsCache = cache; s.includeAll = all && AppStore.canIncludeAll; s.includeLocal = local && AppStore.canIncludeLocal; s.includeApns = apns; s.congestion = cc; s.warp = warp; s.smartConnect = smart;
           s.mux = false; s.quic = false;
           s.changed(); Navigator.pop(c); widget.onSaved();
         })),
@@ -581,4 +587,33 @@ class _PasteImportState extends State<PasteImportSheet> {
           Expanded(child: GradButton('Import', () { final t = ctl.text; Navigator.pop(c); widget.onImport(t); })),
         ]),
       ]);
+}
+
+// ====================================================================== Control Center button, widget, Shortcuts: how to add them
+class QuickButtonSheet extends StatelessWidget {
+  const QuickButtonSheet({super.key});
+
+  @override
+  Widget build(BuildContext c) {
+    final p = c.pal, v = AppStore.iosVersion;
+    Widget block(String title, String steps, IconData icon) => RowCard(child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(icon, size: 22, color: p.a), const SizedBox(width: 12),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(L.t(title), style: TextStyle(color: p.tx, fontSize: 15, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 3),
+            Text(L.t(steps), style: TextStyle(color: p.mut, fontSize: 12.5, height: 1.45)),
+          ])),
+        ]));
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      sheetTitle(c, 'Control Center button'),
+      if (v == 0 || v >= 1800) block('Control Center', 'Open Control Center, hold an empty place, Add a Control, search AJKVPN.', Icons.toggle_on_outlined),
+      if (v == 0 || v >= 1700) block('Home Screen widget', 'Hold an empty place on the Home Screen, Edit, Add Widget, search AJKVPN.', Icons.widgets_outlined),
+      if (v == 0 || v >= 1600) block('Shortcuts and Back Tap', 'In the Shortcuts app add the action "Turn AJKVPN on or off". Back Tap: Settings, Accessibility, Touch.', Icons.touch_app_outlined),
+      if (v > 0 && v < 1600) block('Needs a newer iOS', 'Shortcuts need iOS 16, the widget iOS 17, the Control Center button iOS 18.', Icons.info_outline),
+      Padding(padding: const EdgeInsets.only(top: 10, left: 4),
+          child: Text(L.t('Connect once in the app first. The button uses the server chosen in the app.'), style: TextStyle(color: p.mut, fontSize: 11.5))),
+      const SizedBox(height: 16),
+      GradButton('OK', () => Navigator.pop(c)),
+    ]);
+  }
 }
