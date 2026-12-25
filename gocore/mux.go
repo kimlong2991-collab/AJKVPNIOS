@@ -41,6 +41,8 @@ const (
 // errMuxUnsupported: the server does not speak AJK-MUX (older server); one tunnel per connection is used instead.
 var errMuxUnsupported = errors.New("mux unsupported")
 
+const muxHang = 2.5 // s: a dial that takes longer gets another one next to it
+
 func muxOpenBody(host string, port int) ([]byte, error) {
 	h := []byte(host)
 	if len(h) == 0 || len(h) > 255 {
@@ -545,6 +547,8 @@ type muxPool struct {
 	dialing     int
 	closed      bool
 	unsupported bool
+	gen         int     // counts network changes: a session dialed before the last one is thrown away
+	dialAt      float64 // start of the newest dial
 	refusals    int
 	failUntil   float64
 	stop        chan struct{}
@@ -672,12 +676,20 @@ func (p *muxPool) warm() {
 		return
 	}
 	p.dialing++
+	p.dialAt = nowSec()
+	g := p.gen
 	p.mu.Unlock()
-	go p.background()
+	go p.background(g)
 }
 
-func (p *muxPool) background() {
+func (p *muxPool) background(g int) {
 	s, err := p.dialer()
+	if p.stale(g) {
+		if s != nil {
+			s.kill("network changed")
+		}
+		return
+	}
 	if errors.Is(err, errMuxUnsupported) {
 		p.refused()
 	} else if err != nil {
@@ -686,11 +698,13 @@ func (p *muxPool) background() {
 		p.mu.Unlock()
 	}
 	p.mu.Lock()
-	p.dialing--
+	if g == p.gen {
+		p.dialing--
+	}
 	var drop *muxSession
 	if s != nil {
 		p.refusals = 0
-		if p.closed || p.unsupported {
+		if g != p.gen || p.closed || p.unsupported {
 			drop = s
 		} else {
 			p.list = append(p.list, s)
@@ -701,6 +715,9 @@ func (p *muxPool) background() {
 		drop.kill("closed")
 	}
 }
+
+// stale: the network changed since that dial began; it counts for nothing.
+func (p *muxPool) stale(g int) bool { p.mu.Lock(); defer p.mu.Unlock(); return g != p.gen }
 
 // open returns a stream on the least loaded live session; dials when there is none.
 func (p *muxPool) open(udp bool, host string, port int) (*muxStream, error) {
@@ -733,8 +750,14 @@ func (p *muxPool) open(udp bool, host string, port int) (*muxStream, error) {
 		grow := false
 		if (best == nil || bestN >= muxSoft) && live+p.dialing < p.maxN && nowSec() >= p.failUntil {
 			p.dialing++
+			p.dialAt = nowSec()
+			grow = true
+		} else if best == nil && p.dialing > 0 && p.dialing < p.maxN+2 && nowSec()-p.dialAt > muxHang {
+			p.dialing++ // the running dial hangs (lost in a network that was not ready): everybody waited up to 15 s for it
+			p.dialAt = nowSec()
 			grow = true
 		}
+		g := p.gen
 		p.mu.Unlock()
 		if best == nil {
 			if !grow {
@@ -742,7 +765,7 @@ func (p *muxPool) open(udp bool, host string, port int) (*muxStream, error) {
 				end := nowSec() + 15
 				for nowSec() < end {
 					p.mu.Lock()
-					ready := p.dialing == 0
+					ready := p.dialing == 0 || nowSec()-p.dialAt > muxHang
 					for _, s := range p.list {
 						if s.alive() {
 							ready = true
@@ -758,6 +781,12 @@ func (p *muxPool) open(udp bool, host string, port int) (*muxStream, error) {
 				continue
 			}
 			fresh, err := p.dialer()
+			if p.stale(g) {
+				if fresh != nil {
+					fresh.kill("network changed")
+				}
+				return nil, ajkErr("network changed")
+			}
 			if err != nil {
 				p.mu.Lock()
 				p.dialing--
@@ -784,7 +813,7 @@ func (p *muxPool) open(udp bool, host string, port int) (*muxStream, error) {
 			}
 			best = fresh
 		} else if grow {
-			go p.background()
+			go p.background(g)
 		}
 		if st, err := best.openStream(udp, host, port); err == nil {
 			return st, nil
@@ -798,6 +827,9 @@ func (p *muxPool) killAll(why string) {
 	p.mu.Lock()
 	all := p.list
 	p.list = nil
+	p.gen++
+	p.dialing = 0
+	p.failUntil = 0
 	p.failUntil = 0
 	p.mu.Unlock()
 	for _, s := range all {

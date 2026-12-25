@@ -14,6 +14,7 @@ type h2Pool struct {
 	on      bool
 	conns   []h2Warm
 	filling int
+	gen     int // counts resets: a connection dialed before the last one belongs to the old network
 	lastUse time.Time
 	noFill  time.Time
 	early   int // ready connections the server closed unused, in a row
@@ -115,14 +116,17 @@ func (o *h2Pool) refill() {
 	}
 	for n := target - len(o.conns) - o.filling; n > 0; n-- {
 		o.filling++
+		g := o.gen
 		go func() {
 			h, err := dialH2(&o.p)
 			o.mu.Lock()
-			o.filling--
-			keep := err == nil && o.on
+			if g == o.gen {
+				o.filling--
+			}
+			keep := err == nil && o.on && g == o.gen
 			if keep {
 				o.conns = append(o.conns, h2Warm{h, time.Now()})
-			} else if err != nil {
+			} else if err != nil && g == o.gen {
 				o.noFill = time.Now().Add(5 * time.Second)
 			}
 			o.mu.Unlock()
@@ -157,6 +161,8 @@ func (o *h2Pool) clear(off bool) {
 	o.mu.Lock()
 	all := o.conns
 	o.conns = nil
+	o.gen++
+	o.filling = 0
 	o.noFill = time.Time{}
 	if off {
 		o.on = false

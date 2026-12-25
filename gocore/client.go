@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,7 +15,12 @@ import (
 type ajkClient struct {
 	p         Profile
 	mu        sync.Mutex
+	// WebSocket was refused (a CDN stripped it) AND the server answered XHTTP on the same path: later connections use XHTTP directly.
+	// Before, one refusal was enough: a CDN's short 502 sent the whole session to XHTTP, which a WebSocket inbound does not
+	// answer = "connected" without internet until the VPN was connected again.
 	wsRefused bool
+	fails     atomic.Int32 // connections to the server that failed in a row
+	gen       int          // counts resets of the pool
 	early     int // ready connections the server had closed before they were used, in a row
 	cc        int // 0 = server default, 1 = BBR, 2 = CUBIC
 
@@ -175,6 +181,7 @@ func (c *ajkClient) resetPool() {
 	if c.p.h2 != nil {
 		c.p.h2.clear(false)
 	}
+	netConns.drop() // everything else on the old network, also what is just being opened
 	forgetResolved()
 	device.mu.Lock()
 	device.haveLocal = false // the device has another address on the new network
@@ -182,6 +189,10 @@ func (c *ajkClient) resetPool() {
 	c.mu.Lock()
 	c.noFillUntil = 0
 	c.lastUse = nowSec()
+	c.gen++
+	c.filling = 0
+	c.wsRefused = false
+	c.fails.Store(0)
 	on := c.poolOn
 	c.mu.Unlock()
 	c.refill()
@@ -473,26 +484,27 @@ func (c *ajkClient) refill() {
 		return
 	}
 	c.filling += n
+	g := c.gen
 	c.mu.Unlock()
 	for i := 0; i < n; i++ {
 		go func() {
 			s, err := c.openWarm()
+			// Only err counts: after a failure s can be a nil *wsStream inside a non-nil interface. It went into the pool, and the
+			// next app connection crashed the VPN process.
+			ok := err == nil && s != nil
 			c.mu.Lock()
-			if err != nil {
-				var ur *errUpgradeRefused
-				if errors.As(err, &ur) && !c.p.hasProxy() {
-					c.wsRefused = true
-				} else {
-					c.noFillUntil = nowSec() + 5
-				}
+			if err != nil && g == c.gen { // a refused upgrade too: openStream finds out what works
+				c.noFillUntil = nowSec() + 3
 			}
-			c.filling--
-			keep := s != nil && c.poolOn
+			if g == c.gen {
+				c.filling--
+			}
+			keep := ok && c.poolOn && g == c.gen
 			if keep {
 				c.pool = append(c.pool, warmStream{s: s, at: nowSec()})
 			}
 			c.mu.Unlock()
-			if s != nil && !keep {
+			if ok && !keep {
 				s.close()
 			}
 		}()
@@ -516,6 +528,16 @@ func (c *ajkClient) openV2(udp bool, host string, port int, mux bool) (*v2Conn, 
 }
 
 func (c *ajkClient) openTCP(host string, port int) (tcpTunnel, error) {
+	t, err := c.openTCPNow(host, port)
+	if err != nil {
+		c.fails.Add(1)
+	} else {
+		c.fails.Store(0)
+	}
+	return t, err
+}
+
+func (c *ajkClient) openTCPNow(host string, port int) (tcpTunnel, error) {
 	if c.p.Type == "v2ray" {
 		v, err := c.openV2(false, host, port, false)
 		if err != nil {
@@ -709,9 +731,15 @@ func (c *ajkClient) openStream() (stream, error) {
 		if !errors.As(err, &ur) || p.hasProxy() { // proxy mode is WS only: no XHTTP fallback
 			return nil, err
 		}
+		x := newXhttp(p)
+		if !x.awaitAccepted(6 * time.Second) {
+			go x.close()
+			return nil, err
+		}
 		c.mu.Lock()
-		c.wsRefused = true // same server/path also speaks XHTTP
+		c.wsRefused = true // this server speaks XHTTP on the same path
 		c.mu.Unlock()
+		return x, nil
 	}
 	return newXhttp(p), nil
 }
@@ -770,6 +798,37 @@ func (c *ajkClient) check(host string, timeout time.Duration) error {
 		}
 		return 0, err
 	})
+	return err
+}
+
+// alive: a real answer through the server from one of two well-known places. The second only starts when the first is slow.
+func (c *ajkClient) alive(limit time.Duration) error {
+	next := 1200 * time.Millisecond
+	if smartSlow(&c.p) {
+		limit, next = 12*time.Second, 4*time.Second
+	}
+	hosts := []string{"1.1.1.1", "www.google.com"}
+	got := make(chan error, len(hosts))
+	run := func(h string) { got <- c.check(h, limit) }
+	var err error
+	go run(hosts[0])
+	left := 1
+	select {
+	case err = <-got:
+		if err == nil {
+			return nil
+		}
+		left--
+	case <-time.After(next):
+	}
+	go run(hosts[1])
+	for left++; left > 0; left-- {
+		if e := <-got; e == nil {
+			return nil
+		} else if err == nil {
+			err = e
+		}
+	}
 	return err
 }
 

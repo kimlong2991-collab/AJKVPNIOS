@@ -11,6 +11,20 @@ hourly subscription auto-update.
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
 
+## 1.4.27 - faster connect, internet comes back by itself (like Android 1.5.2)
+- **Fast connect**: the server address, the "Apple / chat on direct" test and the clock check of the last session are used at once
+  and asked again behind the running VPN (`gocore/startmem.go`, file `start.json` in the extension's folder). Only the first
+  connect waits for them. Same server as last time: the tunnel starts without reading the configuration again.
+- **Recovery** (`gocore/netguard.go`): after a network change, or when nothing comes back for 6 s, the server is asked for a real
+  answer until there is one, with new connections each time. Before, connections were cut once, at most every 3 s.
+- `gocore/netconns.go`: a change also ends connects and TLS handshakes that are still running on the old network.
+- One refused WebSocket (a CDN's 502) no longer switches the whole session to XHTTP: only when the server really answers XHTTP.
+- A DNS tunnel that hangs while opening is replaced after 6 s; it blocked every lookup. The server's last address is used while
+  the new network's DNS is not ready.
+- Connections an app has left are closed after 30 s; the local SOCKS server survives an accept error; a connection that failed
+  to open can no longer get into the pool (nil, crash).
+- Import (clipboard, QR, link) and subscription updates keep the selected and the connected server.
+
 ## 1.4.26 - Smart connect (like Android 1.4.32)
 - Settings > Smart connect, off until turned on. "Connect" (app, Control Center, widget, Shortcuts) tests the servers, 6 at a time,
   and takes the fastest one that works. The test is a web request through the server (`gocore/smart.go`), so a V2RAY server with

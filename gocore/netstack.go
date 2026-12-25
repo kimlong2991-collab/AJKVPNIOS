@@ -41,6 +41,7 @@ type netStack struct {
 	stopTick  chan struct{}
 	upBytes   atomic.Int64
 	downBytes atomic.Int64
+	directUp, directDown atomic.Int64 // the part of both that never went through the server (Apple / chat direct)
 }
 
 func newNetStack(sink func([]byte), up upstream) *netStack {
@@ -578,6 +579,9 @@ func (f *udpCore) carry(l *udpLink, game bool) bool {
 			got.Store(true)
 			f.touch()
 			f.st.addDown(len(r.data))
+			if f.st.direct.has(f.key.dip) {
+				f.st.directDown.Add(int64(len(r.data)))
+			}
 			f.st.sendUDP(r.ip, r.port, f.key.sip, f.key.sport, r.data)
 		}
 	}()
@@ -595,6 +599,9 @@ func (f *udpCore) carry(l *udpLink, game bool) bool {
 				return got.Load()
 			}
 			f.st.addUp(len(g.data))
+			if f.st.direct.has(f.key.dip) {
+				f.st.directUp.Add(int64(len(g.data)))
+			}
 		}
 	}
 }

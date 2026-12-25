@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,8 @@ const (
 	socksFakeMask = 0xFFFE0000
 	socksFakePort = 4242
 )
+
+var socksLinger = 30 * time.Second
 
 type socksServer struct {
 	st     *netStack
@@ -170,7 +173,14 @@ func (ss *socksServer) acceptLoop() {
 	for {
 		c, err := ss.ln.AcceptTCP()
 		if err != nil {
-			return
+			ss.mu.Lock()
+			closed := ss.closed
+			ss.mu.Unlock()
+			if closed || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(50 * time.Millisecond) // out of files for a moment. Ending here meant "connected" without internet for good
+			continue
 		}
 		c.SetNoDelay(true)
 		if !ss.track(c) {
@@ -322,7 +332,8 @@ func (ss *socksServer) connect(c *net.TCPConn, ip uint32, host string, port int)
 	st := ss.st
 	var t tcpTunnel
 	var err error
-	if ip != 0 && st.direct.has(ip) {
+	direct := ip != 0 && st.direct.has(ip)
+	if direct {
 		t, err = dialDirectTCP(host, port) // Apple / chat apps on direct
 	} else {
 		t, err = st.up.openTCP(host, port)
@@ -333,6 +344,10 @@ func (ss *socksServer) connect(c *net.TCPConn, ip uint32, host string, port int)
 	}
 	defer t.close()
 	socksRep(c, 0)
+	var last atomic.Int64 // when something came down
+	last.Store(nowMs())
+	over := make(chan struct{})
+	defer close(over)
 	go func() { // app -> server
 		b := make([]byte, 16<<10) // one TLS record; small: the extension has ~50 MB in all
 		for {
@@ -343,10 +358,27 @@ func (ss *socksServer) connect(c *net.TCPConn, ip uint32, host string, port int)
 					return
 				}
 				st.addUp(n)
+				if direct {
+					st.directUp.Add(int64(n))
+				}
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					t.shutdownOutput()
+					// The app has hung up. V2RAY has no way to tell the server, and a dead path never answers: such connections
+					// stayed for good and used up the 200 the packet engine may have.
+					for {
+						select {
+						case <-over:
+							return
+						case <-time.After(socksLinger / 3):
+						}
+						if nowMs()-last.Load() >= socksLinger.Milliseconds() {
+							t.close()
+							c.Close()
+							return
+						}
+					}
 				} else {
 					t.close()
 				}
@@ -359,6 +391,7 @@ func (ss *socksServer) connect(c *net.TCPConn, ip uint32, host string, port int)
 		if err != nil {
 			return
 		}
+		last.Store(nowMs())
 		if d == nil {
 			c.CloseWrite()
 			// keep the connection until the app side finished too (half close)
@@ -370,6 +403,9 @@ func (ss *socksServer) connect(c *net.TCPConn, ip uint32, host string, port int)
 			return
 		}
 		st.addDown(len(d))
+		if direct {
+			st.directDown.Add(int64(len(d)))
+		}
 	}
 }
 

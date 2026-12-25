@@ -206,6 +206,15 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
             return
         }
         lastError = nil
+        // Same server and settings as last time and the configuration is at hand: start in the moment of the tap. When iOS says no
+        // (it was changed or removed in Settings), the normal way below reads it again.
+        if let m = manager, m.isEnabled, m.connection.status == .disconnected, !apply(m, json, name) {
+            do {
+                try m.connection.startVPNTunnel(options: exact ? ["exact": NSNumber(value: true)] : nil)
+                result(true)
+                return
+            } catch {}
+        }
         load { [weak self] m in
             guard let self = self, let m = m else { result(FlutterError(code: "vpn", message: "VPN unavailable", details: nil)); return }
             let start: () -> Void = {
@@ -224,6 +233,14 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
                 }
             }
         }
+    }
+
+    /// Answers when the session is really down (looked at every 50 ms, 2 s at most): a new one can start right then. A fixed
+    /// wait was too long on a fast iPhone and too short on a slow one.
+    private func whenDown(_ left: Int, _ result: @escaping FlutterResult) {
+        let st = manager?.connection.status ?? .invalid
+        if left <= 0 || st == .disconnected || st == .invalid { result(true); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.whenDown(left - 1, result) }
     }
 
     /// The server chosen in the app goes into the VPN configuration right away, so the Control Center button, the widget
@@ -280,7 +297,7 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
         switch call.method {
         case "connect": connect(a["config"] as? String ?? "", name: a["name"] as? String ?? "", exact: a["exact"] as? Bool ?? false, result: result)
         case "prepare": prepare(a["config"] as? String ?? "", name: a["name"] as? String ?? "", result: result)
-        case "disconnect": manager?.connection.stopVPNTunnel(); result(true)
+        case "disconnect": manager?.connection.stopVPNTunnel(); whenDown(40, result)
         case "ping":
             guard let pj = a["profile"] as? String else { result(FlutterError(code: "ping", message: "bad profile", details: nil)); return }
             let devId = a["deviceId"] as? String ?? "", devName = a["deviceName"] as? String ?? ""

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -85,6 +86,7 @@ type dnsFlight struct {
 }
 
 type dnsProxy struct {
+	failed atomic.Int32 // lookups in a row without any answer
 	st         *netStack
 	mu         sync.Mutex
 	chans      map[uint32]*dnsChan
@@ -110,6 +112,16 @@ func (o *dnsProxy) setCache(on bool) {
 		o.cacheOrder = nil
 	}
 	o.mu.Unlock()
+}
+
+// openLimit: how long opening a DNS tunnel may take before another one is tried.
+func (o *dnsProxy) openLimit() int64 {
+	if u, ok := o.st.up.(*switchUp); ok {
+		if c := u.cur.Load(); c != nil && smartSlow(&c.p) {
+			return 20000
+		}
+	}
+	return 6000
 }
 
 func (o *dnsProxy) isStopped() bool { o.mu.Lock(); defer o.mu.Unlock(); return o.stopped }
@@ -336,6 +348,7 @@ func (o *dnsProxy) resetAll() {
 		o.mu.Unlock()
 		return
 	}
+	o.failed.Store(0)
 	o.refreshing = map[string]int64{}
 	o.flights = map[string]*dnsFlight{}
 	all := make([]*dnsChan, 0, len(o.chans))
@@ -655,6 +668,8 @@ type dnsChan struct {
 	mu      sync.Mutex
 	tunnel  udpTunnel
 	opening bool
+	openNo  int   // the newest opening; an older one that still comes back is thrown away
+	openAt  int64
 	lastRx  int64
 	lastTx  int64
 	lastAsk int64 // the last question of an app
@@ -667,6 +682,14 @@ func newDNSChan(o *dnsProxy, d uint32) *dnsChan {
 	return &dnsChan{o: o, dIP: d, lastRx: n, lastTx: n, pending: map[string]*dnsPending{}}
 }
 
+// startLocked opens a tunnel; caller holds the lock.
+func (c *dnsChan) startLocked() {
+	c.opening = true
+	c.openAt = nowMs()
+	c.openNo++
+	go c.openAndRead(c.openNo)
+}
+
 func (c *dnsChan) isUp() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.tunnel != nil }
 
 func (c *dnsChan) warm() {
@@ -675,9 +698,8 @@ func (c *dnsChan) warm() {
 		c.mu.Unlock()
 		return
 	}
-	c.opening = true
+	c.startLocked()
 	c.mu.Unlock()
-	go c.openAndRead()
 }
 
 func (c *dnsChan) query(cIP uint32, cPort int, q []byte, qk string) {
@@ -712,6 +734,9 @@ func (c *dnsChan) pruneLocked(t int64) []string {
 	for k, p := range c.pending {
 		if t-p.at > dnsPendingMs {
 			delete(c.pending, k)
+			if p.ip != 0 && !p.done.isDone() {
+				c.o.failed.Add(1)
+			}
 			if p.qk != "" && p.ip != 0 && !p.done.isDone() {
 				keys = append(keys, p.qk)
 			}
@@ -730,15 +755,11 @@ func (c *dnsChan) submit(p *dnsPending) {
 	tun := c.tunnel
 	if tun == nil {
 		c.queued = append(c.queued, p.q)
-		start := !c.opening
-		if start {
-			c.opening = true
+		if !c.opening {
+			c.startLocked()
 		}
 		c.mu.Unlock()
 		c.o.forget(gone)
-		if start {
-			go c.openAndRead()
-		}
 		return
 	}
 	c.lastTx = t
@@ -773,24 +794,22 @@ func dnsProbeQuery() []byte {
 
 func (c *dnsChan) tick(t int64) {
 	var resend []*dnsPending
-	needProbe, dead, reopen := false, false, false
+	needProbe, dead := false, false
 	c.mu.Lock()
 	gone := c.pruneLocked(t)
 	if c.tunnel == nil {
-		if !c.opening && len(c.pending) > 0 { // opening failed earlier, queries still wanted
+		// Opening failed earlier, or hangs (a server or network that swallows everything): lookups are still wanted. One that hung
+		// blocked every lookup of the phone until it gave up.
+		if (!c.opening || t-c.openAt > c.o.openLimit()) && len(c.pending) > 0 {
 			c.queued = c.queued[:0]
 			for _, p := range c.pending {
 				c.queued = append(c.queued, p.q)
 				p.sentAt = t
 			}
-			c.opening = true
-			reopen = true
+			c.startLocked()
 		}
 		c.mu.Unlock()
 		c.o.forget(gone)
-		if reopen {
-			go c.openAndRead()
-		}
 		return
 	}
 	var probe *dnsPending
@@ -860,7 +879,6 @@ func (c *dnsChan) rebuild(keepQueries bool) {
 		return
 	}
 	t := nowMs()
-	start := false
 	var forgetKeys []string
 	c.mu.Lock()
 	old := c.tunnel
@@ -879,17 +897,14 @@ func (c *dnsChan) rebuild(keepQueries bool) {
 		c.queued = append(c.queued, p.q)
 	}
 	c.lastRx, c.lastTx = t, t
-	if !c.opening && (len(c.queued) > 0 || !keepQueries) {
-		c.opening = true
-		start = true
+	// after a network change also when one is being opened: that one belongs to the old network
+	if !keepQueries || !c.opening && len(c.queued) > 0 {
+		c.startLocked()
 	}
 	c.mu.Unlock()
 	c.o.forget(forgetKeys)
 	if old != nil {
-		old.close()
-	}
-	if start {
-		go c.openAndRead()
+		go old.close() // can wait on a dead path
 	}
 }
 
@@ -905,12 +920,14 @@ func (c *dnsChan) dropped(t udpTunnel) {
 	}
 }
 
-func (c *dnsChan) openAndRead() {
+func (c *dnsChan) openAndRead(no int) {
 	t, err := c.o.st.up.openUDP(ipString(c.dIP), 53)
 	if err != nil {
 		c.mu.Lock()
-		c.opening = false
-		c.queued = nil
+		if no == c.openNo {
+			c.opening = false
+			c.queued = nil
+		}
 		c.mu.Unlock()
 		return // tick() tries again while queries are still wanted
 	}
@@ -922,6 +939,11 @@ func (c *dnsChan) openAndRead() {
 		return
 	}
 	c.mu.Lock()
+	if no != c.openNo {
+		c.mu.Unlock()
+		t.close()
+		return
+	}
 	c.tunnel = t
 	c.opening = false
 	n := nowMs()
@@ -960,6 +982,7 @@ func (c *dnsChan) deliver(d []byte) {
 	k := dnsKeyOf(d)
 	c.mu.Lock()
 	c.lastRx = nowMs()
+	c.o.failed.Store(0)
 	p := c.pending[k]
 	delete(c.pending, k)
 	c.mu.Unlock()

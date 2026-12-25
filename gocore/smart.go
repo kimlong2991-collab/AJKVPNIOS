@@ -262,16 +262,15 @@ func (e *Engine) switchTo(s *smartServer) bool {
 	return true
 }
 
-// replaceDead (stall watch): the server stopped answering and new connections did not help. The others are tested while
-// the VPN stays up. Nothing changes when none answers: then it is the phone's own internet.
-func (e *Engine) replaceDead(c *ajkClient, quiet *time.Time) {
-	time.Sleep(2 * time.Second)
-	if e.stopped.Load() || c.check("1.1.1.1", 5*time.Second) == nil || c.check("www.google.com", 5*time.Second) == nil {
+// replaceDead (netGuard): the phone is online and the server gave no answer several times. The others are tested while the
+// VPN stays up. Nothing changes when none answers: then it is the phone's own internet.
+func (e *Engine) replaceDead() {
+	if e.stopped.Load() || time.Now().Before(e.quiet) {
 		return
 	}
 	s := e.findBest()
 	if s == nil {
-		*quiet = time.Now().Add(time.Minute) // do not test them all again at once
+		e.quiet = time.Now().Add(time.Minute) // do not test them all again at once
 		return
 	}
 	e.mu.Lock()

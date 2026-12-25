@@ -69,9 +69,11 @@ func openTCP(host string, port int, spec *tlsSpec, timeoutSec int) (*tcpConn, er
 	if to < 5 {
 		to = 5
 	}
-	d := net.Dialer{Timeout: time.Duration(to) * time.Second, KeepAlive: 30 * time.Second}
-	raw, err := d.Dial("tcp", net.JoinHostPort(h, strconv.Itoa(port)))
+	raw, err := netConns.dial(net.JoinHostPort(h, strconv.Itoa(port)), time.Duration(to)*time.Second)
 	if err != nil {
+		if sniHost != "" {
+			recheckHost(sniHost) // maybe the server moved
+		}
 		return nil, ajkErr(describeNetErr(err))
 	}
 	if tc, ok := raw.(*net.TCPConn); ok {
@@ -102,6 +104,7 @@ func openTCP(host string, port int, spec *tlsSpec, timeoutSec int) (*tcpConn, er
 		_ = raw.SetDeadline(time.Now().Add(time.Duration(to) * time.Second))
 		if err := tc.Handshake(); err != nil {
 			raw.Close()
+			netConns.forget(raw)
 			return nil, ajkErr(describeTLSErr(err))
 		}
 		_ = raw.SetDeadline(time.Time{})
@@ -329,6 +332,7 @@ func (t *tcpConn) close() {
 	if t.closed.Swap(true) {
 		return
 	}
+	netConns.forget(t.raw)
 	_ = t.c.Close()
 	if t.raw != t.c {
 		_ = t.raw.Close()

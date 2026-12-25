@@ -161,10 +161,13 @@ const directCheckTime = 3500 * time.Millisecond
 // applied again (IncludeApns / ChatDirect have changed).
 func (e *Engine) RecheckDirect() bool {
 	a, c := checkDirect(!e.cfg.IncludeApns, e.cfg.ChatDirect, directCheckTime)
+	rememberDirect(a, c)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	routes := e.routesLate // the server's own address came or changed after the first settings
+	e.routesLate, e.guessed = false, false
 	if a == e.appleOK && c == e.chatOK {
-		return false
+		return routes
 	}
 	e.appleOK, e.chatOK = a, c
 	if e.stack != nil {
@@ -179,5 +182,5 @@ func (e *Engine) RecheckDirect() bool {
 func (e *Engine) DirectPending() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return (!e.cfg.IncludeApns && !e.appleOK) || (e.cfg.ChatDirect && !e.chatOK)
+	return e.guessed || e.routesLate || (!e.cfg.IncludeApns && !e.appleOK) || (e.cfg.ChatDirect && !e.chatOK)
 }

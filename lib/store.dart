@@ -71,7 +71,7 @@ enum VpnStatus { idle, connecting, connected, error }
 class AppStore extends ChangeNotifier {
   static const ccDefault = 0, ccBbr = 1, ccCubic = 2, ccBbr2 = 3, ccBbr3 = 4;
   /// Latency shown = measured x 50 % (same scaling as the Android app: 100 ms measured -> 50 ms shown).
-  static const appVersion = '1.4.26';   // keep in step with pubspec.yaml version
+  static const appVersion = '1.4.27';   // keep in step with pubspec.yaml version
 
   late SharedPreferences _p;
   final List<ServerEntry> servers = [];
@@ -352,7 +352,6 @@ class AppStore extends ChangeNotifier {
     final newIds = <String>[];
     var added = 0, dup = 0, bad = 0;
     final batch = <String>{};
-    var first = true;
     for (final l in extractLinks(text)) {
       try {
         final p = await Profile.parseAsync(l);
@@ -361,10 +360,16 @@ class AppStore extends ChangeNotifier {
         if (defaultExp > 0 && p.exp == 0) p.exp = defaultExp;
         p.name = uniqueName(p.name);
         // new servers go on TOP of the list, in the order of the import (first link = first card)
-        final e = add(p, select: first, groupId: groupId, useCurrent: useCurrent, at: insertAt + added);
+        final e = add(p, groupId: groupId, useCurrent: useCurrent, at: insertAt + added);
         e.subId = subId; newIds.add(e.id);
-        first = false; added++;
+        added++;
       } catch (_) { bad++; }
+    }
+    // An import never takes the selected (or connected) server away; only without a usable one the first new server is selected.
+    final cur = selected;
+    if (subId == null && (cur == null || cur.profile.notice)) {
+      final n = newIds.where((id) => find(id)?.profile.notice == false).firstOrNull;
+      if (n != null) { selectedId = n; save(); }
     }
     if (subId != null) save();
     notifyListeners();
@@ -543,8 +548,8 @@ class AppStore extends ChangeNotifier {
     selectedId = id; changed();
     if (status == VpnStatus.connected || status == VpnStatus.connecting) {
       _switching = true;                                   // events of the old server do not count any more
-      await Native.disconnect();
-      await Future.delayed(const Duration(milliseconds: 600));
+      await Native.disconnect();                           // returns when the old session is really down
+      await Future.delayed(const Duration(milliseconds: 100));
       await connect(exact: true);
     }
   }
@@ -782,7 +787,6 @@ class Subs {
     if (sub.insecure && sub.pin.isEmpty && f.fp.isNotEmpty) sub.pin = f.fp;          // trust on first use
     if (st.extractLinks(f.body).isEmpty) return SubResult(0, 0, 0, 0, 0, error: 'No ajk:// links in this subscription');
     if (sub.name.trim().isEmpty) { sub.name = f.title.isNotEmpty ? f.title : 'Subscription'; }     // "Subscription" unless the provider names it
-    final keepSel = st.selected?.subId == sub.id ? st.selected?.profile.toLink() : null;
     final old = st.servers.where((s) => s.subId == sub.id).toList();
     // a NEW subscription shows on top of the list; an update keeps the place its servers already had
     final at = isNew ? 0 : max(0, st.servers.indexWhere((s) => s.subId == sub.id));
@@ -799,15 +803,38 @@ class Subs {
     }
     if (!st.subs.any((s) => s.id == sub.id)) st.subs.add(sub);
     sub.lastOk = DateTime.now().millisecondsSinceEpoch;
+    keepIds(st, old, st.servers.where((s) => s.subId == sub.id).toList());
     final mine = st.servers.where((s) => s.subId == sub.id).toList();
     sub.encrypted = st.extractLinks(f.body).any(_locked);
     sub.expired = mine.isNotEmpty && mine.every((s) => s.profile.notice);
     sub.expire = f.expire > 0 ? f.expire : mine.fold<int>(0, (m, s) => max(m, s.profile.exp));
-    if (keepSel != null) { final k = mine.where((s) => s.profile.toLink() == keepSel).firstOrNull; if (k != null) st.selectedId = k.id; }
     final cur = st.find(st.selectedId);
     if (cur == null || cur.profile.notice) st.selectedId = (st.servers.where((s) => !s.profile.notice).firstOrNull ?? st.servers.firstOrNull)?.id;
     st.changed();
     return SubResult(r.added, old.length, r.invalid, st.wrongDevice, sub.expire, expired: sub.expired, encrypted: sub.encrypted);
+  }
+
+  /// An update downloads every server anew. One that was in the list before stays the same entry (id, last ping): first by its
+  /// settings, then by its name. A new id each time took the "selected" and "connected" marks away and gave them to another server.
+  static void keepIds(AppStore st, List<ServerEntry> old, List<ServerEntry> fresh) {
+    final left = old.where((s) => !s.profile.notice).toList();
+    var open = fresh.where((s) => !s.profile.notice).toList();
+    void pass(bool Function(ServerEntry o, ServerEntry n) same) {
+      final rest = <ServerEntry>[];
+      for (final n in open) {
+        final o = left.where((x) => same(x, n)).firstOrNull;
+        if (o == null) { rest.add(n); continue; }
+        left.remove(o);
+        o.profile = n.profile; o.groupId = n.groupId; o.subId = n.subId;
+        final at = st.servers.indexOf(n);
+        if (at >= 0) st.servers[at] = o;
+      }
+      open = rest;
+    }
+    // two servers with the same settings: the name decides
+    pass((o, n) => o.profile.name == n.profile.name && AppStore.linkKey(o.profile) == AppStore.linkKey(n.profile));
+    pass((o, n) => AppStore.linkKey(o.profile) == AppStore.linkKey(n.profile));
+    pass((o, n) => o.profile.name == n.profile.name);
   }
 
   static Profile _notice(int exp) {

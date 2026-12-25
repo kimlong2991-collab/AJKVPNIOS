@@ -29,11 +29,41 @@ var resolver = struct {
 
 const resolverTTL = 300 * time.Second
 
-// forgetResolved: the addresses of an old network mean nothing on a new one.
+// forgetResolved: another network. Every address is looked up again there, but used meanwhile: the new network's DNS is often
+// not ready in the first seconds, and waiting for it was a large part of "no internet after a change".
 func forgetResolved() {
 	resolver.mu.Lock()
-	resolver.cache = map[string]resolvedEntry{}
+	for k, e := range resolver.cache {
+		e.at = time.Time{}
+		resolver.cache[k] = e
+	}
 	resolver.mu.Unlock()
+}
+
+// recheckHost: nothing answered at this address (the server moved?): looked up again at the next connection.
+func recheckHost(host string) {
+	k := strings.ToLower(host)
+	resolver.mu.Lock()
+	if e, ok := resolver.cache[k]; ok {
+		e.at = time.Time{}
+		resolver.cache[k] = e
+	}
+	resolver.mu.Unlock()
+}
+
+// primeHost: the address from the last session, used until it is looked up again (at once, in the background).
+func primeHost(host string) string {
+	ip := lastHost(host)
+	if ip == "" {
+		return ""
+	}
+	k := strings.ToLower(host)
+	resolver.mu.Lock()
+	if _, ok := resolver.cache[k]; !ok {
+		resolver.cache[k] = resolvedEntry{ip: ip}
+	}
+	resolver.mu.Unlock()
+	return ip
 }
 
 // resolveHost: a cached name is answered at once; an expired one is refreshed in the background ("" = not found).
@@ -63,23 +93,62 @@ func resolveHost(host string) string {
 	return fetchHost(host)
 }
 
+// fetchHost asks the system first and, when it is slow, the two DoH servers next to it: one after the other took up to 18 s on a
+// network whose DNS does not answer. The first address wins. After 2.5 s without any, the last known one is used.
 func fetchHost(host string) string {
-	ip := systemLookup(host, "ip4")
-	if ip == "" {
-		ip = dohLookup(host, "https://1.1.1.1/dns-query?name="+host+"&type=A")
+	res := make(chan string, 1)
+	go func() {
+		ip := lookupRace(host)
+		if ip != "" {
+			resolver.mu.Lock()
+			resolver.cache[strings.ToLower(host)] = resolvedEntry{ip: ip, at: time.Now()}
+			resolver.mu.Unlock()
+			rememberHost(host, ip)
+		}
+		res <- ip
+	}()
+	last := lastHost(host)
+	if last == "" {
+		return <-res
 	}
-	if ip == "" {
-		ip = dohLookup(host, "https://8.8.8.8/resolve?name="+host+"&type=A")
+	select {
+	case ip := <-res:
+		if ip != "" {
+			return ip
+		}
+	case <-time.After(2500 * time.Millisecond):
 	}
-	if ip == "" {
-		ip = systemLookup(host, "ip") // AAAA-only server / IPv6-only network
+	return last
+}
+
+func lookupRace(host string) string {
+	const n = 3
+	got := make(chan string, n)
+	start := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	go func() { got <- systemLookup(host, "ip4") }()
+	for i, url := range []string{"https://1.1.1.1/dns-query?name=" + host + "&type=A", "https://8.8.8.8/resolve?name=" + host + "&type=A"} {
+		go func(i int, url string) {
+			select {
+			case <-start[i]:
+			case <-time.After(time.Duration(i+1) * 700 * time.Millisecond):
+			}
+			got <- dohLookup(host, url)
+		}(i, url)
 	}
-	if ip != "" {
-		resolver.mu.Lock()
-		resolver.cache[strings.ToLower(host)] = resolvedEntry{ip, time.Now()}
-		resolver.mu.Unlock()
+	next := 0
+	for i := 0; i < n; i++ {
+		if ip := <-got; ip != "" {
+			for ; next < len(start); next++ { // the waiting ones end; nobody reads their answer
+				close(start[next])
+			}
+			return ip
+		}
+		if next < len(start) { // failed: the next one need not wait
+			close(start[next])
+			next++
+		}
 	}
-	return ip
+	return systemLookup(host, "ip") // AAAA-only server / IPv6-only network
 }
 
 func systemLookup(host, network string) string {

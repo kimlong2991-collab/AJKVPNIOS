@@ -1,6 +1,7 @@
 package ajkcore
 
 import (
+	"math"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -19,7 +20,7 @@ import (
 // Swift side: ios_overlay/PacketTunnel/PacketTunnelProvider.swift (the VPN) and ios_overlay/Runner/VpnBridge.swift (ping).
 
 // Version of the Go core (shown in logs).
-const Version = "1.4.26-go"
+const Version = "1.4.27-go"
 
 // PacketFlow is implemented in Swift by the packet tunnel provider. WritePackets receives a batch of IPv4 packets
 // for the device, each one prefixed with its length (2 bytes, big endian). The batch is only valid during the call.
@@ -38,6 +39,12 @@ type Engine struct {
 	running bool
 	appleOK bool // Apple push / chat servers answer on the real network (directcheck.go)
 	chatOK  bool
+	guessed    bool // both are the answer of the last session: asked again right after the start
+	routesLate bool // the server's address came after the first tunnel settings, or is another one now
+	guard      *netGuard
+	verifying  atomic.Bool // Verify decides about the server right now
+	offline    atomic.Bool // iOS says there is no network at all
+	quiet      time.Time   // replaceDead: only used by the guard
 	pinned  []uint32 // the VPN server's IPv4 addresses: always direct (see directSet.pinned)
 	smart   []smartServer // Smart connect's servers (smart.go); empty = off
 	bad     map[string]time.Time
@@ -229,80 +236,149 @@ func (e *Engine) FastStart() bool {
 }
 
 const (
-	prepareWait = 3 * time.Second        // most time for looking up a server given by name
-	directWait  = 800 * time.Millisecond // ... for "can this network reach Apple without the VPN"
+	prepareWait = 3 * time.Second        // most time for looking up a server given by name (first connect only)
+	directWait  = 800 * time.Millisecond // ... for "can this network reach Apple without the VPN" (first connect only)
 	clockWait   = 500 * time.Millisecond // ... for the real time (a wrong clock is corrected by Verify anyway)
 )
 
-// Prepare is the short half of Connect: everything the tunnel settings need, no waiting for the server itself.
+// Prepare is the short half of Connect: everything the tunnel settings need, no waiting for the server itself. What the last
+// session found out is used at once and asked again behind the running VPN, so only the first connect ever waits here.
 func (e *Engine) Prepare() error {
 	p := e.profile()
 	c, err := e.newSession(p)
 	if err != nil {
 		return ajkErr(e.hide(err.Error()))
 	}
+	h := stripBrackets(strings.TrimSpace(p.Address))
+	if p.hasProxy() {
+		h = stripBrackets(p.proxyHost())
+	}
+	known := ""
+	named := parseIPv4(h) == nil && !strings.Contains(h, ":")
+	if named {
+		known = primeHost(h)
+	}
 	addrs := make(chan []uint32, 1)
 	go func() {
-		h := stripBrackets(strings.TrimSpace(p.Address))
-		if p.hasProxy() {
-			h = stripBrackets(p.proxyHost())
-		}
-		if parseIPv4(h) == nil && !strings.Contains(h, ":") {
+		if named {
 			go resolveHost(h) // the address the first connection needs: looked up before the tunnel takes the phone's DNS
 		}
 		addrs <- serverAddrs(&p, e.cfg.DNS)
 	}()
+	apple, chat, guessed := lastDirect()
 	type direct struct{ apple, chat bool }
 	dir := make(chan direct, 1)
+	if !guessed {
+		go func() {
+			a, ch := checkDirect(!e.cfg.IncludeApns, e.cfg.ChatDirect, directCheckTime)
+			rememberDirect(a, ch)
+			dir <- direct{a, ch}
+		}()
+	}
+	synced := make(chan struct{})
 	go func() {
-		a, ch := checkDirect(!e.cfg.IncludeApns, e.cfg.ChatDirect, directCheckTime)
-		dir <- direct{a, ch}
+		defer close(synced)
+		if p.needsClock() {
+			clockSync(false, clockWait)
+		}
 	}()
-	if p.needsClock() {
-		clockSync(false, clockWait)
+	addrWait := prepareWait
+	if known != "" {
+		addrWait = 20 * time.Millisecond
 	}
 	var pinned []uint32
+	late := false
 	select {
 	case pinned = <-addrs:
-	case <-time.After(prepareWait):
+	case <-time.After(addrWait):
+		late = true
+		if b := parseIPv4(known); b != nil {
+			pinned = []uint32{ipU32(b)}
+		}
 	}
-	var d direct // no answer yet = through the tunnel; the provider asks again right after the start (DirectPending)
-	select {
-	case d = <-dir:
-	case <-time.After(directWait):
+	if !guessed {
+		select {
+		case d := <-dir:
+			apple, chat = d.apple, d.chat
+		case <-time.After(directWait): // no answer yet = through the tunnel; the provider asks again right after the start (DirectPending)
+		}
+	}
+	if p.needsClock() && clockWasRight() {
+		go func() { // it was right last time: only when it is wrong now, the first connections are made again
+			clockSync(false, 4*time.Second)
+			if math.Abs(clockSkew()) > 60 && !e.stopped.Load() {
+				c.resetPool()
+			}
+		}()
+	} else {
+		<-synced
 	}
 	e.mu.Lock()
-	e.client, e.pinned, e.appleOK, e.chatOK = c, pinned, d.apple, d.chat
+	e.client, e.pinned, e.appleOK, e.chatOK, e.guessed = c, pinned, apple, chat, guessed
 	e.mu.Unlock()
+	if late {
+		go e.lateAddrs(c, <-addrs)
+	}
 	return nil
 }
 
-// Verify is the other half, run while the VPN is already up: does the server really carry traffic? Three tries (a radio
-// waking up, a clock that is off); an error ends the VPN, so "connected" never stays on for a dead server. nil also when
-// the VPN was stopped meanwhile.
+// lateAddrs: the server's addresses are known now, after the VPN started. The provider sets the routes again (RecheckDirect).
+func (e *Engine) lateAddrs(c *ajkClient, now []uint32) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.client != c || len(now) == 0 {
+		return
+	}
+	have := map[uint32]bool{}
+	for _, ip := range e.pinned {
+		have[ip] = true
+	}
+	for _, ip := range now {
+		if !have[ip] {
+			e.routesLate = true
+		}
+	}
+	e.pinned = now
+	if e.stack != nil {
+		e.stack.direct.pin(now)
+	}
+}
+
+// Verify is the other half, run while the VPN is already up: does the server really carry traffic? Three tries on new
+// connections (a radio waking up, a clock that is off); an error ends the VPN, so "connected" never stays on for a dead
+// server. nil also when the VPN was stopped meanwhile, or when it is the phone's network that is missing: the guard waits for it.
 func (e *Engine) Verify() error {
 	e.mu.Lock()
-	c, st := e.client, e.stack
+	c, st, g := e.client, e.stack, e.guard
 	e.mu.Unlock()
 	if c == nil || st == nil {
 		return nil
 	}
+	e.verifying.Store(true)
+	defer e.verifying.Store(false)
 	p := e.profile()
 	var last error
-	for i, host := range []string{"1.1.1.1", "www.google.com", "1.1.1.1"} {
+	for i := 0; i < 3; i++ {
 		if i > 0 {
 			if p.needsClock() && !clockSynced() {
 				clockSync(true, 3*time.Second)
 			}
 			time.Sleep(400 * time.Millisecond)
+			if e.stopped.Load() {
+				return nil
+			}
+			c.resetPool() // what was opened first may hang on a network that was not ready: before, all apps waited on it
 		}
-		if last = c.check(host, 8*time.Second); last == nil {
+		if last = c.alive(checkWait); last == nil {
 			return nil
 		}
 		e.mu.Lock()
 		here := e.running && e.client == c
 		e.mu.Unlock()
-		if !here || st.downBytes.Load() > 0 { // stopped, or apps are already receiving through it
+		if !here || st.downBytes.Load() > st.directDown.Load() { // stopped, or apps are already receiving through it
+			return nil
+		}
+		if e.offline.Load() || g != nil && (g.recovering.Load() || g.isChanged()) {
 			return nil
 		}
 	}
@@ -447,6 +523,7 @@ func (e *Engine) Start() {
 		e.running = true
 		go e.flusher()
 		e.client.enablePool(true)
+		e.startGuard()
 		return
 	}
 	e.up.cur.Store(e.client)
@@ -459,7 +536,7 @@ func (e *Engine) Start() {
 	e.stack = st
 	e.running = true
 	go e.flusher()
-	go e.stallWatch(st)
+	e.startGuard()
 	e.client.enablePool(true) // ready connections kept fresh: new flows skip TCP/TLS/WS setup
 	dns := e.cfg.DNS
 	if len(dns) == 0 {
@@ -554,80 +631,96 @@ func (e *Engine) flusher() {
 	}
 }
 
-// NetworkChanged: another network, another address, or the network came back after a longer drop. Mux tunnels, VDNS,
-// warm sockets and the server address cache are rebuilt; app connections are reset so apps reconnect at once.
+// NetworkChanged: another network, another address, or the network came back after a longer drop. Returns at once. The guard
+// cuts the old connections and keeps trying until the internet answers again; calls that belong together become one.
 func (e *Engine) NetworkChanged() {
-	e.mu.Lock()
-	c, st, on, w := e.client, e.stack, e.running, e.warp
-	e.mu.Unlock()
-	if !on {
-		return
-	}
-	if w != nil {
-		c.resetPool()
-		w.reconnect() // a new UDP tunnel; the WireGuard session goes on
-		return
-	}
-	c.resetPool()
-	st.networkChanged(true)
-	socksReset(st) // hev mode: app connections of the old path
-}
-
-// stallWatch: recovery when iOS reports no path change (a carrier re-attach, 4G <-> 5G, a call on some networks).
-// Every 2 s: when nothing came back for 8 s while apps kept sending, the server is asked on a new connection. It answers:
-// nothing is cut (a slow website, a one-way upload), only the DNS tunnels are checked. No answer twice: the path is dead
-// and the tunnels are rebuilt as on a network change. Before, 15 s of silence alone cut every connection.
-func (e *Engine) stallWatch(st *netStack) {
-	var lastUp, lastDown, upAtStall int64 = -1, -1, 0
-	var since, quiet time.Time
-	for {
-		time.Sleep(2 * time.Second)
-		e.mu.Lock()
-		alive := e.running && e.stack == st
-		e.mu.Unlock()
-		if !alive {
-			return
-		}
-		up, down := st.upBytes.Load(), st.downBytes.Load()
-		now := time.Now()
-		if lastDown >= 0 && down == lastDown && up > lastUp {
-			if since.IsZero() {
-				since, upAtStall = now, lastUp
-			} else if now.Sub(since) >= 8*time.Second && up-upAtStall >= 2<<10 && now.After(quiet) {
-				since = time.Time{}
-				quiet = now.Add(30 * time.Second)
-				e.mu.Lock()
-				c := e.client
-				e.mu.Unlock()
-				if c == nil {
-					return
-				}
-				if c.check("1.1.1.1", 5*time.Second) != nil && st.downBytes.Load() == down &&
-					c.check("www.google.com", 6*time.Second) != nil && st.downBytes.Load() == down {
-					e.NetworkChanged()
-					if e.smartOn() {
-						e.replaceDead(c, &quiet)
-					}
-				} else {
-					c.checkNow()
-				}
-			}
-		} else if down != lastDown {
-			since = time.Time{}
-		}
-		lastUp, lastDown = up, down
+	if g := e.currentGuard(); g != nil {
+		g.change()
 	}
 }
 
-// CheckNow: same network back after a short drop: tunnels are pinged, only a dead one is replaced.
+// SetOnline: does the iPhone have any network? Without one nothing is tried and no server is called dead.
+func (e *Engine) SetOnline(on bool) {
+	if e.offline.Swap(!on) && on {
+		if g := e.currentGuard(); g != nil {
+			g.poke()
+		}
+	}
+}
+
+// CheckNow: same network back after a short drop, or the iPhone woke up: tunnels are pinged and the server is asked;
+// everything is replaced only when it does not answer.
 func (e *Engine) CheckNow() {
 	e.mu.Lock()
-	c, on := e.client, e.running
+	c, on, g := e.client, e.running, e.guard
 	e.mu.Unlock()
-	if on {
+	if on && c != nil {
 		c.dropWarm() // ready connections from before the drop: new ones cost nothing yet, a dead one would
 		c.checkNow()
+		if g != nil {
+			g.poke()
+		}
 	}
+}
+
+func (e *Engine) currentGuard() *netGuard {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.running {
+		return nil
+	}
+	return e.guard
+}
+
+// startGuard; caller holds the lock.
+func (e *Engine) startGuard() {
+	st, w := e.stack, e.warp
+	now := func() *ajkClient { e.mu.Lock(); defer e.mu.Unlock(); return e.client }
+	g := &netGuard{online: func() bool { return !e.offline.Load() }}
+	g.alive = func() bool { e.mu.Lock(); defer e.mu.Unlock(); return e.running && e.guard == g }
+	g.busy = e.verifying.Load
+	g.reset = func() {
+		c := now()
+		if c == nil {
+			return
+		}
+		c.resetPool()
+		if w != nil {
+			w.reconnect() // a new UDP tunnel; the WireGuard session goes on
+			return
+		}
+		st.networkChanged(true) // mux tunnels, DNS; app connections are reset so apps reconnect at once
+		socksReset(st)          // hev mode: app connections of the old path
+	}
+	if w != nil {
+		g.up, g.down = w.upBytes.Load, w.downBytes.Load
+		g.failed = func() bool { return false }
+		g.check = func(wait time.Duration) bool {
+			c := now()
+			ok := c != nil && c.alive(wait) == nil
+			if ok && !g.recovering.Load() {
+				w.reconnect() // the server answers and WARP is silent: its tunnel is the dead part
+			}
+			return ok
+		}
+		g.dead = func() {}
+	} else {
+		// only what goes through the server counts: Apple push on direct made a dead server look alive
+		g.up = func() int64 { return st.upBytes.Load() - st.directUp.Load() }
+		g.down = func() int64 { return st.downBytes.Load() - st.directDown.Load() }
+		g.failed = func() bool {
+			c := now()
+			return c != nil && c.fails.Load() >= 3 || st.dnsFailing()
+		}
+		g.check = func(wait time.Duration) bool { c := now(); return c != nil && c.alive(wait) == nil }
+		g.dead = func() {
+			if e.smartOn() {
+				e.replaceDead()
+			}
+		}
+	}
+	e.guard = g
+	g.start()
 }
 
 // Stats is {"up":..,"down":..,"flows":..,"transport":".."} for the app.

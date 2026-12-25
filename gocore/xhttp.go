@@ -32,6 +32,7 @@ type xhttpStream struct {
 	downConn   *tcpConn
 	upConns    []*tcpConn
 	upUp       bool
+	accepted   bool // the server answered the download request
 	downUp     bool
 	closeStart bool
 }
@@ -123,6 +124,10 @@ func (x *xhttpStream) downLoop() {
 		if !httpStatusIs(head, "200") {
 			return ajkErr("xhttp downlink refused (check path/host)")
 		}
+		x.m.mu.Lock()
+		x.accepted = true
+		x.m.broadcastLocked()
+		x.m.mu.Unlock()
 		for {
 			line, err := s.readLine()
 			if err != nil {
@@ -303,6 +308,14 @@ func (x *xhttpStream) isAlive() bool {
 	x.m.mu.Lock()
 	defer x.m.mu.Unlock()
 	return !x.closed && !x.eof && x.err == nil && !x.closeStart
+}
+
+// awaitAccepted waits until the server has answered the download request with 200: XHTTP really works on this path.
+func (x *xhttpStream) awaitAccepted(d time.Duration) bool {
+	x.m.mu.Lock()
+	defer x.m.mu.Unlock()
+	x.m.waitLocked(func() bool { return x.accepted || x.closed || x.eof || x.err != nil }, time.Now().Add(d))
+	return x.accepted && !x.closed && x.err == nil
 }
 
 // awaitReady waits until both connections are established (TCP + TLS done), for the pre-warmed pool.

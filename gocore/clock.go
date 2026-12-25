@@ -87,6 +87,7 @@ func clockRun() {
 			clock.synced = true
 			clock.gen++
 			clock.mu.Unlock()
+			rememberClock()
 			return
 		}
 	}

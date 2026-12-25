@@ -17,8 +17,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var addrTimer: DispatchSourceTimer?
     private var lastLink = ""                   // "wifi|en0": the network we are on
     private var lastIPs = Set<String>()         // ... and this phone's IPv4 addresses there
-    private var lastNetReset = 0.0
-    private var resetWaiting = false
     private var offlineSince = 0.0
     private var noAddrSince = 0.0
     private let pathQ = DispatchQueue(label: "ajk.tun.path")
@@ -335,7 +333,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func checkPath(_ path: Network.NWPath) {
         guard running else { return }
         let t = Date().timeIntervalSince1970
-        if path.status != .satisfied { if offlineSince == 0 { offlineSince = t }; return }
+        if path.status != .satisfied {
+            if offlineSince == 0 { offlineSince = t; engine?.setOnline(false) }
+            return
+        }
+        engine?.setOnline(true)
         let l = link(path)
         let ips = Set(PacketTunnelProvider.ipv4(of: l.name))
         let off = offlineSince > 0 ? t - offlineSince : 0
@@ -355,24 +357,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         netReset()
     }
 
-    /// One switch fires several path updates: at most one rebuild per 3 s, and the last change is never lost (Wi-Fi is
-    /// often reported before it has its address; that second update used to be skipped).
+    /// The engine cuts the old connections and keeps trying until the internet answers (gocore/netguard.go); it also puts
+    /// several updates of one switch together, so every one is passed on at once.
     private func netReset() {
-        let left = 3 - (Date().timeIntervalSince1970 - lastNetReset)
-        if left > 0 {
-            if resetWaiting { return }
-            resetWaiting = true
-            pathQ.asyncAfter(deadline: .now() + left) { [weak self] in
-                guard let self = self else { return }
-                self.resetWaiting = false
-                if self.running { self.netReset() }
-            }
-            return
-        }
-        lastNetReset = Date().timeIntervalSince1970
         engine?.networkChanged()
         pathQ.asyncAfter(deadline: .now() + 1) { [weak self] in self?.recheckDirect() }
         recheckLater()
+    }
+
+    /// The iPhone woke up: the path may have died during the sleep. Looked at now, not when the first app hangs.
+    override func wake() {
+        pathQ.async { [weak self] in
+            guard let self = self, self.running else { return }
+            self.engine?.checkNow()
+            if let p = self.monitor?.currentPath { self.checkPath(p) }
+        }
     }
 
     // ------------------------------------------------------------------ Apple / chat on direct
@@ -399,7 +398,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathQ.sync {
             monitor?.cancel(); monitor = nil
             addrTimer?.cancel(); addrTimer = nil
-            lastLink = ""; lastIPs = []; offlineSince = 0; noAddrSince = 0; lastNetReset = 0
+            lastLink = ""; lastIPs = []; offlineSince = 0; noAddrSince = 0
         }
         stopHev()
         engine?.stop()
