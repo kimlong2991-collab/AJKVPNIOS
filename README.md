@@ -1,7 +1,7 @@
 # AJKVPN for iOS (Flutter)
 
 Port of the Android client (`AJKVPN.zip`) to Flutter + a Network Extension whose VPN engine is written in **Go** (`gocore/`).
-UI, 19 themes (AnajakVPN and 5 holiday themes), folders, subscriptions, settings, link format and the wire protocol match the Android app.
+UI, 21 themes (Day, Night, AnajakVPN and 5 holiday themes), folders, subscriptions, settings, link format and the wire protocol match the Android app.
 
 **Transports:** WebSocket · XHTTP · gRPC · AJKDNS (TXT / DNSKEY, custom resolver) · AJKDNS2 (TXT / DNSKEY) · SOCKS5, security none / TLS,
 WS + HTTP proxy + payload. Locked links `ajk://L1.` and `ajk://L2.` (device key in the Keychain), congestion BBR/CUBIC request, DNS cache,
@@ -10,6 +10,12 @@ hourly subscription auto-update.
 ## Status: written, NOT compiled
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
+
+## 1.4.29 - Day and Night themes (like Android 1.5.7 and the website)
+- **Day**: sun, drifting clouds, hot-air balloons, birds, butterflies and petals over a flower field with sugar palms and a house on
+  stilts (`Holiday.day`). **Night**: crescent moon, twinkling and shooting stars and fireflies over a lake with lit houses and a boat
+  (`Holiday.moon`). First in Theme > "Special themes"; "Moving effects" and "Reduce Motion" stop their motion like the other scenes.
+- Only the look changed; the Go core and the tunnel are the same.
 
 ## 1.4.28 - AjakTun, change the server without a gap, steady DNS types (like Android 1.5.4 - 1.5.6)
 - **AjakTun** replaces hev-socks5-tunnel (C) and its local SOCKS5 server: the Go core reads and writes the utun device itself

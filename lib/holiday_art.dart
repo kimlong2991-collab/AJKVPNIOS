@@ -7,8 +7,9 @@ import 'package:flutter/painting.dart';
 ///
 /// The scene and the garland never change, so they are drawn once into two images; a frame only draws those and the moving
 /// things. Every position is worked out from the time alone, so there is no state to update.
-/// [night] is the backdrop of the AnajakVPN theme: only stars.
-enum Holiday { christmas, newYear, chinese, khmer, water, night }
+/// [night] is the backdrop of the AnajakVPN theme: only stars. [day] and [moon] are the Day and Night themes of the website
+/// and the Android app.
+enum Holiday { christmas, newYear, chinese, khmer, water, night, day, moon }
 
 /// The scene that belongs to a theme id, or null for an ordinary colour theme.
 Holiday? holidayOf(String themeId) => switch (themeId) {
@@ -18,6 +19,8 @@ Holiday? holidayOf(String themeId) => switch (themeId) {
       'khmer' => Holiday.khmer,
       'waterfest' => Holiday.water,
       'anajak' => Holiday.night,
+      'day' => Holiday.day,
+      'night' => Holiday.moon,
       _ => null,
     };
 
@@ -36,6 +39,9 @@ const List<Color> _lights = [Color(0xFFFF5A6E), Color(0xFFFFD36B), Color(0xFF58C
 const List<Color> _flags = [Color(0xFF1F4FA8), Color(0xFFD8323C), Color(0xFFF3A81C), Color(0xFF2E9A6B)];
 const List<Color> _burst = [Color(0xFFFFD36B), Color(0xFFFF7AB8), Color(0xFF7CC8F2), Color(0xFF9BE07A), Color(0xFFFF9A5A), Color(0xFFB79CFF)];
 const List<Color> _paper = [Color(0xFFFF8A5C), Color(0xFF4FD2E8), Color(0xFFFFC857), Color(0xFFF07CB0)];
+const List<Color> _petals = [Color(0xFFFF8FB1), Color(0xFFFFC93C), Color(0xFF8FB8FF)];
+const List<Color> _blooms = [Color(0xFFFF8FB1), Color(0xFFFFD24A), Color(0xFFFFFFFF), Color(0xFFB79CFF)];
+const List<Color> _wings = [Color(0xFFFF9D42), Color(0xFF5B8DF0), Color(0xFFF277A6), Color(0xFFFFCF3F)];
 const Color _white = Color(0xFFFFFFFF);
 const Color _gold = Color(0xFFF3BE55);
 
@@ -54,6 +60,7 @@ class HolidayArt {
   ui.Image? top;
   final List<ui.Image> sprites = [];
   final List<ui.Image> boats = [];
+  final List<ui.Image> airs = []; // Day / Night: a cloud, then two hot-air balloons
   final Paint f = Paint();
   final Paint s = Paint();
   final Paint img = Paint();
@@ -88,6 +95,10 @@ class HolidayArt {
       x.dispose();
     }
     boats.clear();
+    for (final x in airs) {
+      x.dispose();
+    }
+    airs.clear();
   }
 
   ui.Image shot(double wd, double ht, void Function(Canvas) paint) {
@@ -106,6 +117,8 @@ class HolidayArt {
     if (kind == Holiday.newYear) return const [Color(0xFF070818), Color(0xFF12143A), Color(0xFF3A2560)];
     if (kind == Holiday.chinese) return const [Color(0xFF2A060C), Color(0xFF4A0C15), Color(0xFF7D1A1C)];
     if (kind == Holiday.water) return const [Color(0xFF04101F), Color(0xFF08274A), Color(0xFF1B5A86)];
+    if (kind == Holiday.day) return const [Color(0xFFA9DCFF), Color(0xFFD6EFFF), Color(0xFFFFF3D9)];
+    if (kind == Holiday.moon) return const [Color(0xFF0A0720), Color(0xFF1B1448), Color(0xFF46307C)];
     return const [Color(0xFFFFF3D2), Color(0xFFFFEBC2), Color(0xFFFFD79A)];
   }
 
@@ -114,6 +127,8 @@ class HolidayArt {
     if (kind == Holiday.newYear) return const Color(0xFF33265F);
     if (kind == Holiday.chinese) return const Color(0xFF8C1A1E);
     if (kind == Holiday.water) return const Color(0xFF0A3558);
+    if (kind == Holiday.day) return const Color(0xFF5FAE5C);
+    if (kind == Holiday.moon) return const Color(0xFF1A1444);
     return const Color(0xFF3F9FB0);
   }
 
@@ -149,6 +164,15 @@ class HolidayArt {
       }
       if (kind == Holiday.khmer) fall(cv, t, 22);
       if (kind == Holiday.water) fireworks(cv, t, ground - 40);
+      if (kind == Holiday.day) {
+        birds(cv, t);
+        drift(cv, t);
+        butterflies(cv, t, ground);
+      }
+      if (kind == Holiday.moon) {
+        shootingStar(cv, t);
+        fireflies(cv, t, ground);
+      }
     }
     if (backdrop && kind == Holiday.water) river(cv, moving ? t : 4, ground - sceneH);
     picture(cv, tp, topPad - lift, topH);
@@ -239,6 +263,8 @@ class HolidayArt {
     if (kind == Holiday.chinese) pagoda(cv);
     if (kind == Holiday.khmer) angkor(cv);
     if (kind == Holiday.water) palace(cv);
+    if (kind == Holiday.day) field(cv);
+    if (kind == Holiday.moon) lake(cv);
   }
 
   void pine(Canvas cv, double x, double y, double ht, Color color, bool snowy) {
@@ -574,8 +600,9 @@ class HolidayArt {
     box(cv, 194, 130, 206, 150, 5);
   }
 
-  void palm(Canvas cv, double x, double y, double ht) {
-    stroke(cv, const Color(0xFF7A4A22), 3, (Path p) {
+  void palm(Canvas cv, double x, double y, double ht,
+      [Color trunk = const Color(0xFF7A4A22), Color leaf1 = const Color(0xFF4C8B3F), Color leaf2 = const Color(0xFF3B7534)]) {
+    stroke(cv, trunk, 3, (Path p) {
       p.moveTo(x, y);
       p.quadraticBezierTo(x + 3, y - ht * .5, x, y - ht);
     });
@@ -586,7 +613,7 @@ class HolidayArt {
       final double sa = math.sin(a);
       final double ex = x + ca * leaf;
       final double ey = y - ht + sa * leaf;
-      shape(cv, i % 2 == 0 ? const Color(0xFF4C8B3F) : const Color(0xFF3B7534), (Path p) {
+      shape(cv, i % 2 == 0 ? leaf1 : leaf2, (Path p) {
         p.moveTo(x, y - ht);
         p.lineTo(ex + sa * 4.4, ey - ca * 4.4);
         p.lineTo(ex + ca * 4, ey + sa * 4);
@@ -675,6 +702,8 @@ class HolidayArt {
     if (kind == Holiday.chinese) rope = const Color(0xFFD9A441);
     if (kind == Holiday.khmer) rope = const Color(0xFFB9803A);
     if (kind == Holiday.water) rope = const Color(0xFF2F6E9C);
+    if (kind == Holiday.day) rope = const Color(0xFF5F9F57);
+    if (kind == Holiday.moon) rope = const Color(0xFF6F5FAE);
     stroke(cv, rope, 1.3, (Path p) {
       p.moveTo(0, 3);
       for (int i = 0; i < n; i++) {
@@ -723,6 +752,27 @@ class HolidayArt {
           paper(cv, _paper[i % 4]);
         }
       }
+      if (kind == Holiday.day) {
+        // two leaves, a flower in every bow
+        shape(cv, const Color(0xFF6DB463), (Path p) {
+          p.moveTo(0, 0);
+          p.quadraticBezierTo(-9, -3, -12, 5);
+          p.quadraticBezierTo(-4, 7, 0, 0);
+        });
+        shape(cv, const Color(0xFF8CCB74), (Path p) {
+          p.moveTo(0, 0);
+          p.quadraticBezierTo(9, -3, 12, 5);
+          p.quadraticBezierTo(4, 7, 0, 0);
+        });
+        if (i % 3 == 1) blossom(cv, 0, 7, 5.6, _petals[(i / 3).floor() % 3], const Color(0xFFFFF6CF));
+      }
+      if (kind == Holiday.moon) {
+        if (i % 3 == 1) {
+          crescent(cv, 2, 6, 5.6, const Color(0xFFFFE3A3));
+        } else {
+          star(cv, 0, 5, 4, i % 2 == 0 ? const Color(0xFFFFF0C8) : const Color(0xFFCBB8FF));
+        }
+      }
       cv.restore();
     }
   }
@@ -751,6 +801,30 @@ class HolidayArt {
   // ---------------------------------------------------------------- moving things (every frame)
   /// Small pictures, 24 x 24 points each: the first one is what falls most, see [fall], [snow] and [lanterns].
   void makeSprites() {
+    if (kind == Holiday.day) {
+      add((Canvas cv) {
+        f.color = const Color(0xFFFFB3C7);
+        oval(cv, 0, 0, 3.6, 6.2);
+      });
+      add((Canvas cv) {
+        f.color = _white;
+        oval(cv, 0, 0, 3, 5.4);
+      });
+      airs.add(cloud(_white, const Color(0xFFE6F4FF)));
+      airs.add(balloon(const Color(0xFFFF7D6B), const Color(0xFFFFD45E)));
+      airs.add(balloon(const Color(0xFF4D9BF0), _white));
+    }
+    if (kind == Holiday.moon) {
+      // firefly
+      add((Canvas cv) {
+        disc(cv, 0, 0, 11, const [Color(0xFFFFFBD0), Color(0xFFFFE98A), Color(0x66D9F07A), Color(0x00D9F07A)], const [0.0, 0.16, 0.3, 1.0]);
+      });
+      // moonlight
+      add((Canvas cv) {
+        disc(cv, 0, 0, 12, const [_white, Color(0xF2FFFFFF), Color(0x00FFFFFF)], const [0.0, 0.35, 1.0]);
+      });
+      airs.add(cloud(const Color(0xFF8A78D8), const Color(0xFF5A479C)));
+    }
     if (kind == Holiday.water) {
       add((Canvas cv) {
         disc(cv, 0, 0, 12, const [_white, Color(0xF2FFFFFF), Color(0x00FFFFFF)], const [0.0, 0.35, 1.0]);
@@ -839,6 +913,17 @@ class HolidayArt {
   /// Stars and the moon behind the scene.
   void behind(Canvas cv, double ground, double t) {
     if (kind == Holiday.khmer || kind == Holiday.chinese) return;
+    if (kind == Holiday.day) {
+      sun(cv, ground, t);
+      clouds(cv, t, ground, .95);
+      balloonsFly(cv, t, ground);
+      return;
+    }
+    if (kind == Holiday.moon) {
+      moonSky(cv, ground, t);
+      clouds(cv, t, ground, .22);
+      return;
+    }
     for (int i = 0; i < 34; i++) {
       f.color = _fade(_white, .22 + .5 * math.sin(t * (.4 + _rnd(i, 3)) + i).abs());
       dot(cv, _rnd(i, 1) * w, _rnd(i, 2) * math.max(80.0, ground - 120), .6 + _rnd(i, 4) * .8);
@@ -954,7 +1039,7 @@ class HolidayArt {
 
   /// The bulbs of the garland glow one after the other.
   void twinkle(Canvas cv, double t) {
-    if (kind != Holiday.christmas && kind != Holiday.newYear && kind != Holiday.water) return;
+    if (kind != Holiday.christmas && kind != Holiday.newYear && kind != Holiday.water && kind != Holiday.moon) return;
     final int n = swags();
     final double seg = w / n;
     for (int i = 0; i < n * 3; i++) {
@@ -963,7 +1048,7 @@ class HolidayArt {
       Color bulb = const Color(0xFFFFD36B);
       if (kind == Holiday.christmas) bulb = _lights[i % 4];
       if (kind == Holiday.water && i % 3 != 1) bulb = _paper[i % 4];
-      f.color = _fade(bulb, .34 * a);
+      f.color = _fade(bulb, (kind == Holiday.moon ? .2 : .34) * a);
       dot(cv, ((i / 3).floor() + q) * seg, ropeY(q) + 6, 9);
     }
   }
@@ -1205,6 +1290,375 @@ class HolidayArt {
       oval(cv, x + 158, y + 27.5, 9, 1.5);
       img.color = _white;
       cv.drawImageRect(im, Rect.fromLTRB(0, 0, im.width.toDouble(), im.height.toDouble()), Rect.fromLTRB(x, y, x + 170, y + 34), img);
+    }
+  }
+
+  // ---------------------------------------------------------------- Day: hills, sugar palms, a house on stilts, a flower field
+  /// Five round petals in [petal] around a [heart].
+  void blossom(Canvas cv, double x, double y, double r, Color petal, Color heart) {
+    f.color = petal;
+    for (int i = 0; i < 5; i++) {
+      final double a = i * _tau / 5 - math.pi / 2;
+      dot(cv, x + math.cos(a) * r * .62, y + math.sin(a) * r * .62, r * .5);
+    }
+    f.color = heart;
+    dot(cv, x, y, r * .34);
+  }
+
+  void house(Canvas cv, double x, double y, double k, Color wall, Color tiled, Color leg, Color window) {
+    cv.save();
+    cv.translate(x, y);
+    cv.scale(k, k);
+    s.color = leg;
+    s.strokeWidth = 2.4;
+    line(cv, -17, 0, -17, -16);
+    line(cv, -6, 0, -6, -16);
+    line(cv, 6, 0, 6, -16);
+    line(cv, 17, 0, 17, -16);
+    s.strokeWidth = 1.8;
+    line(cv, 22, 0, 15, -16);
+    line(cv, 25, -4, 18, -4);
+    line(cv, 22.5, -10, 16.5, -10);
+    f.color = wall;
+    box(cv, -20, -34, 20, -15, 0);
+    shape(cv, tiled, (Path p) {
+      p.moveTo(-27, -32);
+      p.lineTo(-15, -50);
+      p.lineTo(15, -50);
+      p.lineTo(27, -32);
+    });
+    f.color = window;
+    box(cv, -13, -30, -5, -22, 1);
+    box(cv, 5, -30, 13, -22, 1);
+    f.color = leg;
+    box(cv, -21, -16.5, 21, -14.5, 0);
+    cv.restore();
+  }
+
+  void field(Canvas cv) {
+    land(cv, const Color(0xFFB9E0E4), 92, 13, 60);
+    land(cv, const Color(0xFFA3D8BD), 112, 11, 240);
+    land(cv, const Color(0xFF8CCD95), 132, 8, 20);
+    tiles(cv, () {
+      f.color = const Color(0xFF74BD7C);
+      for (int i = 0; i < 20; i++) {
+        oval(cv, i * 21.0 + _rnd(i, 1) * 8, 137 + 4 * math.sin(i), 9 + _rnd(i, 2) * 7, 6 + _rnd(i, 3) * 5);
+      }
+      palm(cv, 40, 150, 74);
+      palm(cv, 64, 152, 54);
+      palm(cv, 318, 150, 66);
+      palm(cv, 362, 152, 88);
+      palm(cv, 384, 152, 60);
+      house(cv, 118, 154, 1, const Color(0xFFD79A5B), const Color(0xFFB4532F), const Color(0xFF7A4A22), const Color(0xFFFFF3CF));
+    });
+    f.shader = ui.Gradient.linear(const Offset(0, 150), const Offset(0, sceneH), const [Color(0xFFA6D977), Color(0xFF5FAE5C)]);
+    f.color = _white;
+    box(cv, 0, 150, w, sceneH, 0);
+    f.shader = null;
+    for (int row = 0; row < 4; row++) {
+      stroke(cv, const Color(0x667CC062), 1.4 + row * .5, (Path p) {
+        double x = 0;
+        while (x <= w + 16) {
+          final double y = 158 + row * row * 3.4 + row * 6 + 1.6 * math.sin(x / 60 + row);
+          if (x == 0) {
+            p.moveTo(x, y);
+          } else {
+            p.lineTo(x, y);
+          }
+          x += 16;
+        }
+      });
+    }
+    final int n = (w / 11).floor() + 1;
+    for (int i = 0; i < n; i++) {
+      final double x = i * 11.0 + _rnd(i, 1) * 9;
+      final double y = 186 + _rnd(i, 2) * 20;
+      final double ht = 6 + _rnd(i, 3) * 6;
+      stroke(cv, const Color(0xFF4B9A4E), 1.5, (Path p) {
+        p.moveTo(x, y);
+        p.quadraticBezierTo(x - 1, y - ht * .6, x - 3, y - ht);
+        p.moveTo(x, y);
+        p.quadraticBezierTo(x + 1, y - ht * .6, x + 3.5, y - ht * .9);
+      });
+      if (i % 3 == 0) blossom(cv, x, y - ht - 1, 3.7, _blooms[(_rnd(i, 4) * 4).floor()], const Color(0xFFF59A1B));
+    }
+  }
+
+  ui.Image cloud(Color a, Color b) {
+    return shot(150, 64, (Canvas cv) {
+      f.shader = ui.Gradient.linear(const Offset(0, 6), const Offset(0, 58), [a, b]);
+      f.color = _white;
+      dot(cv, 38, 40, 18);
+      dot(cv, 62, 27, 22);
+      dot(cv, 92, 30, 20);
+      dot(cv, 114, 42, 15);
+      box(cv, 26, 38, 124, 58, 10);
+      f.shader = null;
+    });
+  }
+
+  ui.Image balloon(Color a, Color b) {
+    return shot(60, 88, (Canvas cv) {
+      s.color = const Color(0xFF8A6A45);
+      s.strokeWidth = 1.2;
+      line(cv, 22, 52, 25, 72);
+      line(cv, 38, 52, 35, 72);
+      f.color = const Color(0xFFA8713A);
+      box(cv, 23, 71, 37, 81, 3);
+      shape(cv, a, (Path p) {
+        p.moveTo(30, 3);
+        p.cubicTo(52, 3, 57, 24, 50, 38);
+        p.cubicTo(46, 46, 40, 51, 37, 56);
+        p.lineTo(23, 56);
+        p.cubicTo(20, 51, 14, 46, 10, 38);
+        p.cubicTo(3, 24, 8, 3, 30, 3);
+      });
+      shape(cv, b, (Path p) {
+        p.moveTo(30, 3);
+        p.cubicTo(39, 6, 42, 38, 35, 56);
+        p.lineTo(25, 56);
+        p.cubicTo(18, 38, 21, 6, 30, 3);
+      });
+      shape(cv, const Color(0x55FFFFFF), (Path p) {
+        p.moveTo(13, 14);
+        p.quadraticBezierTo(9, 24, 14, 34);
+        p.quadraticBezierTo(12, 22, 17, 12);
+      });
+    });
+  }
+
+  /// Height at which the sun and the moon stand.
+  double lightY(double ground) => math.max(58.0, ground - 268);
+
+  void sun(Canvas cv, double ground, double t) {
+    final double x = w * .77;
+    final double y = lightY(ground);
+    f.color = const Color(0x33FFD45E);
+    dot(cv, x, y, 56 + 2 * math.sin(t * 1.4));
+    f.color = const Color(0x40FFD45E);
+    dot(cv, x, y, 45);
+    s.color = const Color(0xFFFFB020);
+    s.strokeWidth = 4;
+    for (int i = 0; i < 16; i++) {
+      final double a = i * _tau / 16 + t * .13;
+      final double far = i % 2 == 0 ? 50 : 45;
+      final double ca = math.cos(a);
+      final double sa = math.sin(a);
+      line(cv, x + ca * 37, y + sa * 37, x + ca * far, y + sa * far);
+    }
+    f.color = const Color(0xFFFFC233);
+    dot(cv, x, y, 30);
+    f.color = const Color(0xFFFFD45E);
+    dot(cv, x, y, 24);
+  }
+
+  void air(Canvas cv, int n, double x, double y, double bw, double bh, double alpha) {
+    final ui.Image im = airs[n];
+    img.color = _fade(_white, alpha);
+    cv.drawImageRect(im, Rect.fromLTRB(0, 0, im.width.toDouble(), im.height.toDouble()), Rect.fromLTRB(x, y, x + bw, y + bh), img);
+  }
+
+  void clouds(Canvas cv, double t, double ground, double alpha) {
+    final int n = w > 700 ? 8 : 5;
+    for (int i = 0; i < n; i++) {
+      final double z = .5 + _rnd(i, 1) * .6;
+      final double cw = 150 * z;
+      final double x = _wrap((i + _rnd(i, 2) * .5) / n * (w + cw) + t * (4 + z * 7), w + cw) - cw;
+      air(cv, 0, x, ground * (.1 + .5 * _wrap(i * .382 + .1, 1)), cw, 64 * z, alpha);
+    }
+  }
+
+  void balloonsFly(Canvas cv, double t, double ground) {
+    for (int i = 0; i < 2; i++) {
+      final double z = i == 0 ? .86 : .68;
+      final double x = w * (i == 0 ? .3 : .56) + math.sin(t * .13 + i * 2) * w * .06;
+      final double y = ground * (i == 0 ? .26 : .5) + math.sin(t * .4 + i * 1.7) * 12;
+      air(cv, i + 1, x - 30 * z, y, 60 * z, 88 * z, .96);
+    }
+  }
+
+  void birds(Canvas cv, double t) {
+    final double x0 = _wrap(t * 24 + 120, w + 260) - 80;
+    final double y0 = h * .2 + math.sin(t * .5) * 14;
+    stroke(cv, const Color(0xBF4A6D92), 1.7, (Path p) {
+      for (int i = 0; i < 5; i++) {
+        final double x = x0 - (i - 2).abs() * 17.0 - (i > 2 ? 6.0 : 0.0);
+        final double y = y0 + (i - 2) * 13.0;
+        final double q = math.sin(t * 7 + i * .9) * 4;
+        p.moveTo(x - 7, y - q);
+        p.quadraticBezierTo(x - 3, y - 3, x, y);
+        p.quadraticBezierTo(x + 3, y - 3, x + 7, y - q);
+      }
+    });
+  }
+
+  /// Loose petals in the wind.
+  void drift(Canvas cv, double t) {
+    final int n = math.min(18, (w / 42).round());
+    for (int i = 0; i < n; i++) {
+      final double z = _rnd(i, 1);
+      final double y = _wrap(_rnd(i, 2) * (h + 40) + t * (13 + z * 16), h + 40) - 20;
+      final double x = _wrap(_rnd(i, 3) * w + t * 7 + math.sin(t * .6 + i * 2) * 18, w + 30) - 15;
+      sprite(cv, i % 2, x, y, 15 + z * 9, math.sin(t * .8 + i) * 1.3 + i, .88);
+    }
+  }
+
+  void butterflies(Canvas cv, double t, double ground) {
+    for (int i = 0; i < 4; i++) {
+      final double x = _wrap(_rnd(i, 1) * w + t * (9 + i * 2) + math.sin(t * .9 + i) * 26, w + 30) - 15;
+      final double y = ground - 45 - 60 * _rnd(i, 2) + math.sin(t * 1.3 + i * 2) * 18;
+      final double q = .25 + .75 * math.sin(t * 8 + i).abs();
+      cv.save();
+      cv.translate(x, y);
+      cv.rotate(.35 * math.sin(t + i));
+      f.color = _wings[i];
+      oval(cv, -4.2 * q, -2.6, 4.2 * q, 4);
+      oval(cv, 4.2 * q, -2.6, 4.2 * q, 4);
+      oval(cv, -3 * q, 3, 3 * q, 2.9);
+      oval(cv, 3 * q, 3, 3 * q, 2.9);
+      f.color = const Color(0xFF43332A);
+      box(cv, -.7, -4, .7, 4, .7);
+      cv.restore();
+    }
+  }
+
+  // ---------------------------------------------------------------- Night: a lake between dark hills, houses with their lights on
+  /// Moon crescent, open to the upper right.
+  void crescent(Canvas cv, double x, double y, double r, Color color) {
+    cv.save();
+    cv.translate(x, y);
+    cv.rotate(-.49);
+    cv.scale(r, r);
+    // outer circle from horn to horn, back along a smaller circle
+    shape(cv, color, (Path p) {
+      p.arcTo(const Rect.fromLTRB(-1, -1, 1, 1), math.pi * 5 / 18, math.pi * 26 / 18, true);
+      p.arcTo(const Rect.fromLTRB(-.1232, -.766, 1.4088, .766), math.pi * 1.5, -math.pi, false);
+    });
+    cv.restore();
+  }
+
+  void glowDisc(Canvas cv, double x, double y, double r, int alpha) {
+    disc(cv, x, y, r, [const Color(0xFFFFCF70).withAlpha(alpha), const Color(0x00FFCF70)], const [0.0, 1.0]);
+  }
+
+  void litHouse(Canvas cv, double x, double k) {
+    const Color dark = Color(0xFF0F0A2B);
+    glowDisc(cv, x, 150 - 26 * k, 36 * k, 0x55);
+    house(cv, x, 151, k, const Color(0xFF1C1545), dark, dark, const Color(0xFFFFD36B));
+    f.color = const Color(0x52FFD36B); // the windows in the water
+    for (int q = -9; q < 10; q += 18) {
+      for (int i = 0; i < 4; i++) {
+        box(cv, x + q * k - 4 + i * .6, 157 + i * 6.0, x + q * k + 4 - i * .6, 158.6 + i * 6, .8);
+      }
+    }
+  }
+
+  void lake(Canvas cv) {
+    land(cv, const Color(0xFF3B2C78), 84, 15, 130);
+    land(cv, const Color(0xFF2B2162), 108, 12, 300);
+    land(cv, const Color(0xFF211A50), 130, 8, 40);
+    f.shader = ui.Gradient.linear(const Offset(0, 146), const Offset(0, sceneH), const [Color(0xFF4A3A90), Color(0xFF1A1444)]);
+    f.color = _white;
+    box(cv, 0, 146, w, sceneH, 0);
+    f.shader = null;
+    final int n = (w / 10).floor();
+    for (int i = 0; i < n; i++) {
+      f.color = _fade(i % 4 == 0 ? const Color(0xFFFFE3A3) : const Color(0xFFCBB8FF), .1 + _rnd(i, 3) * .22);
+      final double x = _rnd(i, 4) * w;
+      final double y = 151 + _rnd(i, 5) * 54;
+      box(cv, x, y, x + 8 + _rnd(i, 6) * 24, y + 1.2, .6);
+    }
+    const Color dark = Color(0xFF0F0A2B);
+    const Color leaf = Color(0xFF18123F);
+    const Color leaf2 = Color(0xFF130E36);
+    tiles(cv, () {
+      f.color = const Color(0xFF150F3A);
+      oval(cv, 70, 150, 120, 9);
+      oval(cv, 372, 150, 86, 8);
+      palm(cv, 16, 150, 84, dark, leaf, leaf2);
+      palm(cv, 40, 150, 58, dark, leaf, leaf2);
+      palm(cv, 352, 150, 70, dark, leaf, leaf2);
+      palm(cv, 388, 150, 96, dark, leaf, leaf2);
+      litHouse(cv, 92, 1);
+      litHouse(cv, 146, .78);
+      litHouse(cv, 318, .8);
+      // a small boat with a lamp
+      shape(cv, dark, (Path p) {
+        p.moveTo(214, 178);
+        p.quadraticBezierTo(238, 187, 264, 178);
+        p.quadraticBezierTo(260, 189, 250, 189);
+        p.lineTo(228, 189);
+        p.quadraticBezierTo(218, 189, 214, 178);
+      });
+      s.color = dark;
+      s.strokeWidth = 1.6;
+      line(cv, 240, 180, 240, 164);
+      glowDisc(cv, 240, 163, 15, 0x88);
+      f.color = const Color(0xFFFFE3A3);
+      dot(cv, 240, 163, 2.6);
+    });
+    final int reeds = (w / 7).floor() + 1;
+    for (int i = 0; i < reeds; i++) {
+      final double x = i * 7.0 + _rnd(i, 1) * 6;
+      final double ht = 8 + _rnd(i, 2) * 15;
+      stroke(cv, const Color(0xFF120D33), 1.7, (Path p) {
+        p.moveTo(x, sceneH);
+        p.quadraticBezierTo(x, sceneH - ht * .6, x + (_rnd(i, 3) - .5) * 8, sceneH - ht);
+      });
+    }
+  }
+
+  void moonSky(Canvas cv, double ground, double t) {
+    final int n = math.min(90, (w * h / 4600).floor());
+    for (int i = 0; i < n; i++) {
+      final double z = _rnd(i, 4);
+      f.color = _fade(_white, .25 + .6 * math.sin(t * (.35 + _rnd(i, 3) * .7) + i).abs());
+      dot(cv, _rnd(i, 1) * w, _rnd(i, 2) * math.max(80.0, ground - 110), .5 + z * z * z * 1.5);
+    }
+    final double x = w * .77;
+    final double y = lightY(ground);
+    sprite(cv, 1, x, y, 190 + 8 * math.sin(t * 1.4), 0, .2);
+    crescent(cv, x, y, 32, const Color(0xFFFFE3A3));
+    f.color = const Color(0x66D9A94F);
+    dot(cv, x - 18, y - 2, 4);
+    dot(cv, x - 11, y + 16, 5);
+    dot(cv, x - 21, y + 10, 2.4);
+    // stars on strings, swinging
+    const List<double> strings = [19, 25, 12];
+    for (int i = 0; i < 3; i++) {
+      cv.save();
+      cv.translate(x + 4 + i * 11, y - 27 + i * 5);
+      cv.rotate(.09 * math.sin(t * 1.5 + i * 1.3));
+      s.color = const Color(0xAACBB8FF);
+      s.strokeWidth = 1;
+      line(cv, 0, 0, 0, strings[i]);
+      star(cv, 0, strings[i] + 4, 5.4 - i * .8, i == 1 ? const Color(0xFFCBB8FF) : const Color(0xFFFFD36B));
+      cv.restore();
+    }
+  }
+
+  void shootingStar(Canvas cv, double t) {
+    final double q = t / 6.5;
+    final int no = q.floor();
+    final double k = (q - no) * 6.5 / 1.1;
+    if (k > 1) return;
+    final double x = w * (.35 + .6 * _rnd(no, 1)) - k * 230;
+    final double y = h * (.1 + .25 * _rnd(no, 2)) + k * 105;
+    s.strokeWidth = 2;
+    for (int i = 0; i < 8; i++) {
+      s.color = _fade(i < 2 ? _white : const Color(0xFFCBB8FF), math.sin(k * math.pi) * (1 - i / 8)); // the tail fades out in steps
+      line(cv, x + i * 11, y - i * 5, x + (i + 1) * 11, y - (i + 1) * 5);
+    }
+  }
+
+  void fireflies(Canvas cv, double t, double ground) {
+    final int n = math.min(26, (w / 24).round());
+    for (int i = 0; i < n; i++) {
+      final double a = math.sin(t * (.8 + _rnd(i, 6)) + i * 1.9);
+      if (a < .02) continue;
+      final double x = _rnd(i, 1) * w + math.sin(t * (.3 + _rnd(i, 4) * .4) + i * 2) * 30;
+      final double y = ground - 16 - _rnd(i, 2) * 190 + math.sin(t * (.5 + _rnd(i, 3) * .5) + i) * 20;
+      sprite(cv, 0, x, y, 13 + _rnd(i, 5) * 12, 0, math.sqrt(a));
     }
   }
 

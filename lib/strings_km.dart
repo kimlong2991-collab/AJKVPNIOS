@@ -259,6 +259,8 @@ const Map<String, String> kmStrings = {
 /// Theme picker names ("Light" is also the scanner's torch button, so these have their own table).
 const Map<String, String> kmThemes = {
   'Smart': 'ឆ្លាតវៃ (តាមរូប)',
+  'Day': 'ថ្ងៃ',
+  'Night': 'យប់',
   'Christmas': 'បុណ្យណូអែល',
   'New Year': 'ឆ្នាំថ្មីសកល',
   'Chinese New Year': 'ចូលឆ្នាំចិន',

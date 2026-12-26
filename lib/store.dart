@@ -71,7 +71,7 @@ enum VpnStatus { idle, connecting, connected, error }
 class AppStore extends ChangeNotifier {
   static const ccDefault = 0, ccBbr = 1, ccCubic = 2, ccBbr2 = 3, ccBbr3 = 4;
   /// Latency shown = measured x 50 % (same scaling as the Android app: 100 ms measured -> 50 ms shown).
-  static const appVersion = '1.4.28';   // keep in step with pubspec.yaml version
+  static const appVersion = '1.4.29';   // keep in step with pubspec.yaml version
 
   late SharedPreferences _p;
   final List<ServerEntry> servers = [];
