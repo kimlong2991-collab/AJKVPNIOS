@@ -1,7 +1,13 @@
 package ajkcore
 
+import (
+	"encoding/binary"
+	"math/bits"
+)
+
 // IPv4 / TCP / UDP byte helpers.
 const (
+	protoICMP = 1
 	protoTCP = 6
 	protoUDP = 17
 	tcpFIN   = 0x01
@@ -11,16 +17,26 @@ const (
 	tcpACK   = 0x10
 )
 
+// csumAdd adds b (as 16-bit words) to acc, eight bytes at a time: every byte of a download goes through here.
 func csumAdd(acc uint32, b []byte) uint32 {
-	n := len(b)
-	i := 0
-	for ; i+1 < n; i += 2 {
-		acc += uint32(b[i])<<8 | uint32(b[i+1])
+	s, c := uint64(acc), uint64(0)
+	for ; len(b) >= 32; b = b[32:] {
+		s, c = bits.Add64(s, binary.BigEndian.Uint64(b), c)
+		s, c = bits.Add64(s, binary.BigEndian.Uint64(b[8:]), c)
+		s, c = bits.Add64(s, binary.BigEndian.Uint64(b[16:]), c)
+		s, c = bits.Add64(s, binary.BigEndian.Uint64(b[24:]), c)
 	}
-	if i < n {
-		acc += uint32(b[i]) << 8
+	for ; len(b) >= 8; b = b[8:] {
+		s, c = bits.Add64(s, binary.BigEndian.Uint64(b), c)
 	}
-	return acc
+	var t [8]byte
+	copy(t[:], b)
+	s, c = bits.Add64(s, binary.BigEndian.Uint64(t[:]), c)
+	s, c = bits.Add64(s, 0, c)
+	s = s>>32 + s&0xffffffff
+	s = s>>32 + s&0xffffffff
+	s = s>>16 + s&0xffff
+	return uint32(s)
 }
 
 func csumFold(acc uint32) int {
@@ -32,10 +48,14 @@ func csumFold(acc uint32) int {
 
 // ipHeader writes a 20 byte IPv4 header (DF set, TTL 64) and its checksum at offset 0.
 func ipHeader(b []byte, totalLen, id, proto int, src, dst uint32) {
+	ipHeaderFrag(b, totalLen, id, 0x4000, proto, src, dst)
+}
+
+func ipHeaderFrag(b []byte, totalLen, id, frag, proto int, src, dst uint32) {
 	b[0], b[1] = 0x45, 0
 	put16(b, 2, totalLen)
 	put16(b, 4, id)
-	put16(b, 6, 0x4000)
+	put16(b, 6, frag)
 	b[8], b[9] = 64, byte(proto)
 	b[10], b[11] = 0, 0
 	put32(b, 12, src)

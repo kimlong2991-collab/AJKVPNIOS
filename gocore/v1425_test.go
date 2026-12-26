@@ -209,7 +209,7 @@ func TestHttpsRecordAndMtu(t *testing.T) {
 		t.Fatal("no answer")
 	}
 	// MTU 1420: the stack offers and uses 1380-byte segments
-	st.tcp(tcpPkt(tcpSYN, 1000, 0, nil, []byte{2, 4, 0x05, 0xb4}), 20, 0x0AE90002, 0x01020304)
+	st.input(tcpPkt(tcpSYN, 1000, 0, nil, []byte{2, 4, 0x05, 0xb4}))
 	select {
 	case r := <-ch:
 		if r[20+13] != tcpSYN|tcpACK || r[40] != 2 || u16(r, 42) != 1380 {

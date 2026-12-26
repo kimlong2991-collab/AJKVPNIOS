@@ -11,6 +11,25 @@ hourly subscription auto-update.
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
 
+## 1.4.28 - AjakTun, change the server without a gap, steady DNS types (like Android 1.5.4 - 1.5.6)
+- **AjakTun** replaces hev-socks5-tunnel (C) and its local SOCKS5 server: the Go core reads and writes the utun device itself
+  (`gocore/tundev.go`, `tcpflow.go`, `ring.go`, `netstack.go`). The design is that of Android's `libajaktun.so`, written in Go because an
+  iOS extension has no .so files. SACK both ways, lost packets sent again after 120 ms, keepalives and window probes answered, large
+  UDP in pieces, ping answered, QUIC and IPv6 refused at once, at most 8 MB of buffers for all connections together. When the device
+  cannot be opened (and with WARP), packetFlow moves the packets through the same engine. `HevSocks5Tunnel.xcframework`, `build_hev_ios.sh`
+  and `link_hev.rb` are gone.
+- **Another server while connected** (`gocore/switch.go`): the VPN stays up. The new server is tested next to the old one, then takes over in one
+  moment. Before, the VPN was stopped and started; apps connected outside of it in between and hung. A dead server ends the VPN with the
+  error, like before. Other changed settings, WARP, or an extension that does not answer the app: stop and start as before.
+  Control Center, the widget and Shortcuts start with the server chosen last (`switched.json` in the extension's folder). Their label keeps the
+  name of the server the VPN was started with until it is switched off.
+- **DNS / DNS2 / VDNS** (`gocore/udpports.go`): queries leave from 4 UDP ports in turn, each one replaced after 30 - 52 s or 8 MB. A port that
+  gets far fewer answers than the others is being slowed down by the network: it is replaced within half a second, and the others earlier from
+  then on (the limit is learned). Before, one long, busy UDP connection was slowed down for good; only airplane mode helped then.
+- **VDNS**: the window follows the link (`vayPace`): on weak links the full window ran the queues over and nothing arrived for seconds. A dead VDNS
+  server no longer holds up another one; tunnels left over from ping tests close after 15 s.
+- Tests with a real network interface (`ajaktun_test.go`, `switch_test.go`; root): Linux here, a utun device in the GitHub build (a report only).
+
 ## 1.4.27 - faster connect, internet comes back by itself (like Android 1.5.2)
 - **Fast connect**: the server address, the "Apple / chat on direct" test and the clock check of the last session are used at once
   and asked again behind the running VPN (`gocore/startmem.go`, file `start.json` in the extension's folder). Only the first

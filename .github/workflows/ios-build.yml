@@ -47,6 +47,16 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
+      # The packet engine AjakTun with a real utun device and this Mac's own network stack on the other side (needs root), the closest thing to an
+      # iPhone a build machine has. Only a report: it never stops the build.
+      - name: Test AjakTun on a utun device
+        continue-on-error: true
+        timeout-minutes: 8
+        working-directory: gocore
+        run: |
+          go test -c -o /tmp/ajaktun.test .
+          sudo /tmp/ajaktun.test -test.v -test.timeout 6m -test.run 'TestTun|TestSwitch|TestCanSwitch'
+
       - name: Set up Flutter (stable)
         uses: subosito/flutter-action@v2
         with:
@@ -83,13 +93,6 @@ jobs:
           sh tools/build_gocore.sh
           test -d Frameworks/Ajkcore.xcframework
 
-      - name: Build hev-socks5-tunnel (HevSocks5Tunnel.xcframework)
-        working-directory: ios
-        run: |
-          set -e
-          sh tools/build_hev_ios.sh
-          test -d Frameworks/HevSocks5Tunnel.xcframework
-
       - name: Flutter dependencies
         run: |
           set -e
@@ -101,7 +104,6 @@ jobs:
         run: |
           set -e
           ruby tools/setup_ios.rb            # adds PacketTunnel, links the Go core (safe to run again)
-          ruby tools/link_hev.rb             # hev-socks5-tunnel into PacketTunnel
           sh tools/patch_info_plist.sh
 
       - name: Configure deployment targets and bundle IDs
@@ -147,7 +149,6 @@ jobs:
           test -d "$EXT"
           # the Go core is linked statically into both binaries
           if grep -aq "AJKVPNIOS/gocore" "$EXT/PacketTunnel"; then echo "Go core linked into PacketTunnel"; else echo "::warning::Go core not found in PacketTunnel binary"; fi
-          if grep -aq "socks5 tunnel" "$EXT/PacketTunnel"; then echo "hev-socks5-tunnel linked into PacketTunnel"; else echo "::error::hev-socks5-tunnel not in PacketTunnel"; exit 1; fi
           test -d "$APP/PlugIns/AjkWidget.appex" || { echo "::error::Control Center / widget extension missing"; exit 1; }
           # iOS 13 / 14 have no Swift concurrency of their own: the app must bring it
           if otool -L "$APP/Runner" | grep -q "@rpath/libswift_Concurrency"; then

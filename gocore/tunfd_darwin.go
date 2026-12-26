@@ -32,5 +32,5 @@ static int ajk_tun_fd(void) {
 */
 import "C"
 
-// TunFd is the utun file descriptor of this Network Extension (-1 when not found): hev-socks5-tunnel reads it directly.
+// TunFd is the utun file descriptor of this Network Extension (-1 when not found): AjakTun reads and writes it directly (Engine.StartTun).
 func TunFd() int { return int(C.ajk_tun_fd()) }

@@ -1,14 +1,12 @@
 package ajkcore
 
 import (
-	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -331,49 +329,6 @@ func TestDnsChange(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if !c.isUp() {
 		t.Error("still waiting for the old network")
-	}
-}
-
-// Connections whose app hung up while the server never answers must not stay: the packet engine has room for 200.
-func TestAbandoned(t *testing.T) {
-	was := socksLinger
-	socksLinger = 900 * time.Millisecond
-	defer func() { socksLinger = was }()
-	s := startWeb(t, 0, 2) // never answers
-	l := newPhoneLink(t, s.ln.Addr().String())
-	e := startEngine(t, l.use(s.profile()))
-	info := strings.Fields(e.StartSocks())
-	if len(info) != 3 {
-		t.Fatal(info)
-	}
-	pt := 0
-	for _, ch := range info[0] {
-		pt = pt*10 + int(ch-'0')
-	}
-	time.Sleep(500 * time.Millisecond)
-	base := netConns.count()
-	var wg sync.WaitGroup
-	var closed atomic.Int32
-	for i := 0; i < 30; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			c, _ := hevLogin(t, pt, info[1], info[2], []byte{5, 1, 0, 1, 9, 9, 9, 9, 0, 80})
-			defer c.Close()
-			c.Write([]byte("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
-			time.Sleep(100 * time.Millisecond)
-			c.(*net.TCPConn).CloseWrite()
-			c.SetReadDeadline(time.Now().Add(6 * time.Second))
-			_, err := io.Copy(io.Discard, c)
-			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-				closed.Add(1)
-			}
-		}()
-	}
-	wg.Wait()
-	time.Sleep(300 * time.Millisecond)
-	if closed.Load() != 30 || netConns.count() > base+3 {
-		t.Errorf("%d of 30 closed, connections %d -> %d", closed.Load(), base, netConns.count())
 	}
 }
 

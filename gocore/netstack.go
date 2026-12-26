@@ -1,6 +1,7 @@
 package ajkcore
 
 import (
+	"encoding/binary"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,27 +19,33 @@ type flowKey struct {
 }
 
 const (
-	maxFlows    = 300 // flows x per-flow buffer must stay well below the extension's ~50 MB
+	maxFlows    = 400 // the least recently used one makes room (see flowBudget for the memory)
 	udpIdle     = 150 * time.Second
 	maxUDPFlows = 128
 )
 
 type netStack struct {
-	downBuf   atomic.Int64 // bytes waiting in every flow's download buffer (shared budget, see flowBudget)
-	sink      func([]byte)
+	held      atomic.Int64 // memory of every connection's buffers (see flowBudget)
+	sink      func([]byte) // packets for the device while dev is nil (iOS packetFlow)
+	dev       atomic.Pointer[tunDev]
+	touched   []*tcpFlow // connections that got something in this batch: only the reader
+	frags     map[fragKey]*frag
+	due       atomic.Int64 // when a connection wants to be looked at (0 = never)
+	dueWake   chan struct{}
 	up        upstream
 	mu        sync.Mutex
 	flows     map[flowKey]*tcpFlow
 	udpFlows  map[flowKey]*udpFlow
 	cones     map[flowKey]*coneFlow
 	coneIDs   map[flowKey][]byte
-	ipID      int
+	ipID      atomic.Uint32
 	stopped   bool
 	allowQuic bool
 	dns       *dnsProxy
 	dnsSrv    map[uint32]bool // the VPN's DNS servers: only DNS to these is answered by the proxy (nil = all DNS)
 	direct    directSet // "Apple on direct": addresses whose connections skip the tunnel
 	stopTick  chan struct{}
+	ticks     int
 	upBytes   atomic.Int64
 	downBytes atomic.Int64
 	directUp, directDown atomic.Int64 // the part of both that never went through the server (Apple / chat direct)
@@ -46,7 +53,10 @@ type netStack struct {
 
 func newNetStack(sink func([]byte), up upstream) *netStack {
 	s := &netStack{sink: sink, up: up, flows: map[flowKey]*tcpFlow{}, udpFlows: map[flowKey]*udpFlow{},
-		cones: map[flowKey]*coneFlow{}, coneIDs: map[flowKey][]byte{}, ipID: randIntn(0x10000), stopTick: make(chan struct{})}
+		cones: map[flowKey]*coneFlow{}, coneIDs: map[flowKey][]byte{}, stopTick: make(chan struct{}),
+		frags: map[fragKey]*frag{}, dueWake: make(chan struct{}, 1)}
+	s.ipID.Store(randU32())
+	go s.timers()
 	s.dns = newDNSProxy(s)
 	s.direct.setOn(true) // the default; the engine sets the user's choice
 	go func() {
@@ -117,23 +127,19 @@ func (s *netStack) stop() {
 	for _, f := range s.flows {
 		all = append(all, f)
 	}
-	s.flows = map[flowKey]*tcpFlow{}
 	s.mu.Unlock()
 	close(s.stopTick)
-	socksStop(s)
 	s.closeUDP(time.Now().Add(time.Hour))
 	for _, f := range all {
-		f.shutdownSilently()
+		f.fail() // the apps hear that their connections are over, with the device still there to tell them
+	}
+	if d := s.dev.Load(); d != nil {
+		d.close()
 	}
 	s.dns.shutdown()
 }
 
-func (s *netStack) nextID() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ipID = (s.ipID + 1) & 0xffff
-	return s.ipID
-}
+func (s *netStack) nextID() int { return int(s.ipID.Add(1) & 0xffff) }
 
 func (s *netStack) remove(k flowKey, f *tcpFlow) {
 	s.mu.Lock()
@@ -144,18 +150,76 @@ func (s *netStack) remove(k flowKey, f *tcpFlow) {
 }
 
 func (s *netStack) tick() {
+	s.dns.tick(nowMs())
+	if s.ticks++; s.ticks%8 != 0 {
+		return
+	}
+	now := monoMs()
+	for _, f := range s.allFlows() {
+		f.check(now)
+	}
+	s.closeUDP(time.Now().Add(-udpIdle))
+}
+
+func (s *netStack) allFlows() []*tcpFlow {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	all := make([]*tcpFlow, 0, len(s.flows))
 	for _, f := range s.flows {
 		all = append(all, f)
 	}
-	s.mu.Unlock()
-	t := nowMs()
-	for _, f := range all {
-		f.tick(t)
+	return all
+}
+
+// timer: a connection waits for an answer until at.
+func (s *netStack) timer(at int64) {
+	for {
+		d := s.due.Load()
+		if d != 0 && d <= at {
+			return
+		}
+		if s.due.CompareAndSwap(d, at) {
+			select {
+			case s.dueWake <- struct{}{}:
+			default:
+			}
+			return
+		}
 	}
-	s.dns.tick(t)
-	s.closeUDP(time.Now().Add(-udpIdle))
+}
+
+// timers sends again what got lost. It sleeps while nothing is under way: a quiet iPhone is not woken up.
+func (s *netStack) timers() {
+	t := time.NewTimer(time.Hour)
+	defer t.Stop()
+	for {
+		wait := time.Hour
+		if d := s.due.Load(); d != 0 {
+			wait = time.Duration(max(0, d-monoMs())) * time.Millisecond
+		}
+		t.Reset(wait)
+		select {
+		case <-s.stopTick:
+			return
+		case <-s.dueWake:
+			continue
+		case <-t.C:
+		}
+		now := monoMs()
+		if d := s.due.Load(); d == 0 || d > now {
+			continue
+		}
+		s.due.Store(0) // before looking: a timer set meanwhile is not lost
+		next := int64(0)
+		for _, f := range s.allFlows() {
+			if at := f.tick(now); at != 0 && (next == 0 || at < next) {
+				next = at
+			}
+		}
+		if next != 0 {
+			s.timer(max(next, now+10))
+		}
+	}
 }
 
 // networkChanged: the phone switched network. hard = it really moved to another network / got another address:
@@ -163,10 +227,6 @@ func (s *netStack) tick() {
 func (s *netStack) networkChanged(hard bool) {
 	s.mu.Lock()
 	st := s.stopped
-	all := make([]*tcpFlow, 0, len(s.flows))
-	for _, f := range s.flows {
-		all = append(all, f)
-	}
 	s.mu.Unlock()
 	if st {
 		return
@@ -176,113 +236,264 @@ func (s *netStack) networkChanged(hard bool) {
 		return
 	}
 	s.closeUDP(time.Now().Add(time.Hour))
-	for _, f := range all {
+	for _, f := range s.allFlows() {
 		f.fail()
 	}
 }
 
+// serverChanged: another server, the same network. What goes direct (Apple push, chat apps) does not notice.
+func (s *netStack) serverChanged() {
+	s.dns.clear()
+	s.dns.resetAll()
+	s.mu.Lock()
+	var udp []*udpFlow
+	var cones []*coneFlow
+	for k, f := range s.udpFlows {
+		if !s.direct.has(k.dip) {
+			udp = append(udp, f)
+		}
+	}
+	for _, c := range s.cones {
+		cones = append(cones, c)
+	}
+	s.mu.Unlock()
+	for _, f := range udp {
+		f.close()
+	}
+	for _, c := range cones {
+		c.close()
+	}
+	now := s.upNow()
+	for _, f := range s.allFlows() {
+		if f.direct {
+			continue
+		}
+		f.Lock()
+		old := f.via != nil && (f.via != now || now == s.up)
+		f.Unlock()
+		if old {
+			f.fail()
+		}
+	}
+}
+
+// upNow is the server new connections go through.
+func (s *netStack) upNow() upstream {
+	if u, ok := s.up.(*switchUp); ok {
+		return u.cur.Load()
+	}
+	return s.up
+}
+
 // ------------------------------------------------------------------ input from TUN
 
-func (s *netStack) input(p []byte) {
-	ln := len(p)
-	if ln < 20 || p[0]>>4 != 4 { // IPv6: dropped on purpose
+// start: AjakTun takes the VPN interface. head = bytes before each packet. ended is called when the interface is gone on its own.
+func (s *netStack) start(fd, head int, ended func()) error {
+	d, err := openTun(fd, head)
+	if err != nil {
+		return err
+	}
+	s.dev.Store(d)
+	go func() {
+		d.run(s.feed, s.settle)
+		s.dev.CompareAndSwap(d, nil)
+		d.close()
+		s.mu.Lock()
+		stopped := s.stopped
+		s.mu.Unlock()
+		if !stopped && ended != nil {
+			ended()
+		}
+	}()
+	return nil
+}
+
+// out sends one packet to the device; p has tunHead free bytes in front and is only valid during the call.
+func (s *netStack) out(p []byte) {
+	if d := s.dev.Load(); d != nil {
+		d.write(p)
 		return
 	}
+	s.sink(append([]byte(nil), p[tunHead:]...))
+}
+
+// settle: the end of a batch, one ACK per connection for everything that came.
+func (s *netStack) settle() {
+	for i, f := range s.touched {
+		f.touched = false
+		f.settle()
+		s.touched[i] = nil
+	}
+	s.touched = s.touched[:0]
+}
+
+// input takes one packet that came alone.
+func (s *netStack) input(p []byte) {
+	s.feed(p)
+	s.settle()
+}
+
+// feed takes one packet of a batch (settle ends it). Never called by two goroutines at once; p is only valid during the call.
+func (s *netStack) feed(p []byte) {
+	ln := len(p)
+	if ln < 20 {
+		return
+	}
+	if p[0]>>4 == 6 {
+		s.noV6(p)
+		return
+	}
+	ihl, total := int(p[0]&0xf)*4, u16(p, 2)
+	if p[0]>>4 != 4 || ihl < 20 || total < ihl || total > ln {
+		return
+	}
+	src, dst := u32(p, 12), u32(p, 16)
+	d := p[ihl:total]
+	if u16(p, 6)&0x3fff != 0 { // a datagram larger than the MTU comes in pieces
+		if d = s.reassemble(p[:total], ihl, src, dst); d == nil {
+			return
+		}
+	}
+	switch p[9] {
+	case protoTCP:
+		s.tcp(d, src, dst)
+	case protoUDP:
+		s.udp(p[:ihl], d, src, dst)
+	case protoICMP:
+		if len(d) >= 8 && d[0] == 8 { // ping: answered here (only TCP and UDP can go through the server)
+			r := append([]byte(nil), d...)
+			r[0], r[2], r[3] = 0, 0, 0
+			put16(r, 2, csumFold(csumAdd(0, r)))
+			s.sendIP(protoICMP, dst, src, r)
+		}
+	}
+}
+
+type fragKey struct {
+	src, dst uint32
+	id       int
+	proto    byte
+}
+
+type frag struct {
+	parts map[int][]byte
+	total int
+	at    int64
+}
+
+func (s *netStack) reassemble(p []byte, ihl int, src, dst uint32) []byte {
+	now := monoMs()
+	k := fragKey{src, dst, u16(p, 4), p[9]}
+	off, more, d := (u16(p, 6)&0x1fff)*8, u16(p, 6)&0x2000 != 0, p[ihl:]
+	if off+len(d) > 65535 || more && len(d)%8 != 0 {
+		return nil
+	}
+	f := s.frags[k]
+	if f == nil {
+		for x, y := range s.frags {
+			if now-y.at > 5000 || len(s.frags) >= 32 && now-y.at > 1000 {
+				delete(s.frags, x)
+			}
+		}
+		if len(s.frags) >= 32 {
+			return nil
+		}
+		f = &frag{parts: map[int][]byte{}, total: -1, at: now}
+		s.frags[k] = f
+	}
+	if !more {
+		f.total = off + len(d)
+	}
+	if len(f.parts) < 64 {
+		f.parts[off] = append([]byte(nil), d...)
+	}
+	if f.total < 0 {
+		return nil
+	}
+	b := make([]byte, 0, f.total)
+	for len(b) < f.total {
+		x := f.parts[len(b)]
+		if len(x) == 0 {
+			return nil
+		}
+		b = append(b, x...)
+	}
+	delete(s.frags, k)
+	return b
+}
+
+func (s *netStack) tcp(d []byte, src, dst uint32) {
+	if len(d) < 20 {
+		return
+	}
+	hl := int(d[12]>>4) * 4
+	if hl < 20 || hl > len(d) {
+		return
+	}
+	k := flowKey{src, u16(d, 0), dst, u16(d, 2)}
+	seg := tcpSegment{flags: int(d[13] & 0x3f), seq: u32(d, 4), ack: u32(d, 8), wnd: u16(d, 14), opts: d[20:hl], data: d[hl:]}
 	s.mu.Lock()
-	stopped := s.stopped
+	f, stopped := s.flows[k], s.stopped
 	s.mu.Unlock()
 	if stopped {
 		return
 	}
-	ihl := int(p[0]&0xf) * 4
-	if ihl < 20 || ln < ihl {
-		return
-	}
-	total := u16(p, 2)
-	if total < ihl || total > ln {
-		return
-	}
-	ln = total
-	if u16(p, 6)&0x3fff != 0 { // fragments are not supported
-		return
-	}
-	src, dst := u32(p, 12), u32(p, 16)
-	switch p[9] {
-	case protoTCP:
-		s.tcp(p[:ln], ihl, src, dst)
-	case protoUDP:
-		s.udp(p[:ln], ihl, src, dst)
-	}
-}
-
-func (s *netStack) tcp(p []byte, o int, src, dst uint32) {
-	ln := len(p)
-	if ln < o+20 {
-		return
-	}
-	sport, dport := u16(p, o), u16(p, o+2)
-	seq, ack := u32(p, o+4), u32(p, o+8)
-	dataOff := int(p[o+12]>>4) * 4
-	flags := int(p[o+13] & 0x3f)
-	wnd := u16(p, o+14)
-	if dataOff < 20 || o+dataOff > ln {
-		return
-	}
-	payload := p[o+dataOff:]
-	k := flowKey{src, sport, dst, dport}
-	s.mu.Lock()
-	f := s.flows[k]
-	if f == nil {
-		if flags&tcpSYN != 0 && flags&(tcpACK|tcpRST) == 0 {
-			if len(s.flows) >= maxFlows {
-				s.mu.Unlock()
-				s.sendRstFor(src, sport, dst, dport, seq, ack, flags, len(payload))
-				return
+	isNew := seg.flags&(tcpSYN|tcpACK|tcpRST) == tcpSYN
+	if f != nil {
+		if !isNew || f.sameSyn(seg.seq) {
+			f.deliver(&seg)
+			if !f.touched {
+				f.touched = true
+				s.touched = append(s.touched, f)
 			}
-			mss, wscale := 0, -1
-			for i := o + 20; i+1 < o+dataOff; {
-				kind := int(p[i])
-				if kind == 0 {
-					break
-				}
-				if kind == 1 {
-					i++
-					continue
-				}
-				ol := int(p[i+1])
-				if ol < 2 {
-					break
-				}
-				if kind == 2 && ol == 4 && i+3 < o+dataOff {
-					mss = u16(p, i+2)
-				}
-				if kind == 3 && ol == 3 && i+2 < o+dataOff { // window scale
-					wscale = int(p[i+2])
-					if wscale > 14 {
-						wscale = 14
-					}
-				}
-				i += ol
-			}
-			nf := newTCPFlow(s, k)
-			s.flows[k] = nf
-			s.mu.Unlock()
-			nf.onSyn(seq, mss, wscale)
 			return
 		}
-		s.mu.Unlock()
-		if flags&tcpRST == 0 {
-			s.sendRstFor(src, sport, dst, dport, seq, ack, flags, len(payload))
+		f.abandon() // the app uses the port again: the old connection is long gone on its side
+	}
+	if !isNew || dst>>28 >= 14 || dst == 0 {
+		if seg.flags&tcpRST == 0 {
+			s.sendRstFor(src, k.sport, dst, k.dport, seg.seq, seg.ack, seg.flags, len(seg.data))
 		}
 		return
 	}
+	s.makeRoom()
+	f = newTCPFlow(s, k, seg.seq, seg.wnd, seg.opts)
+	f.direct = s.direct.has(dst)
+	s.mu.Lock()
+	s.flows[k] = f
 	s.mu.Unlock()
-	f.onSegment(flags, seq, ack, wnd, payload)
+	f.answerSyn()
+}
+
+// makeRoom: too many connections: the one that was quiet for the longest time ends.
+func (s *netStack) makeRoom() {
+	s.mu.Lock()
+	n := len(s.flows)
+	s.mu.Unlock()
+	if n < maxFlows {
+		return
+	}
+	var old *tcpFlow
+	var at int64
+	for _, f := range s.allFlows() {
+		if !f.mu.TryLock() {
+			continue
+		}
+		used := f.used
+		f.Unlock()
+		if old == nil || used < at {
+			old, at = f, used
+		}
+	}
+	if old != nil {
+		old.fail()
+	}
 }
 
 // sendRstFor is the RFC 793 reset for a segment that belongs to no connection.
 func (s *netStack) sendRstFor(src uint32, sport int, dst uint32, dport int, seq, ack uint32, flags, payLen int) {
-	b := make([]byte, 40)
+	v := make([]byte, tunHead+40)
+	b := v[tunHead:]
 	var rseq, rack uint32
 	rflags := tcpRST
 	if flags&tcpACK != 0 {
@@ -304,23 +515,30 @@ func (s *netStack) sendRstFor(src uint32, sport int, dst uint32, dport int, seq,
 	put32(b, 28, rack)
 	b[32], b[33] = 0x50, byte(rflags)
 	put16(b, 36, transportChecksum(b, protoTCP, dst, src, 20))
-	s.sink(b)
+	s.out(v)
 }
 
-func (s *netStack) udp(p []byte, o int, src, dst uint32) {
-	if len(p) < o+8 {
+func (s *netStack) udp(ip, d []byte, src, dst uint32) {
+	if len(d) < 8 {
 		return
 	}
-	sport, dport := u16(p, o), u16(p, o+2)
-	ulen := u16(p, o+4)
-	if ulen < 8 || o+ulen > len(p) {
+	sport, dport, n := u16(d, 0), u16(d, 2), u16(d, 4)
+	if n < 8 || n > len(d) {
 		return
 	}
-	data := append([]byte(nil), p[o+8:o+ulen]...)
-	s.udpData(src, sport, dst, dport, data)
+	if dport == 443 && !s.allowQuic && dst < 0xE0000000 && !s.direct.has(dst) {
+		// refused with "port unreachable": Safari and apps use TCP at once instead of waiting for a timeout
+		b := append([]byte{3, 3, 0, 0, 0, 0, 0, 0}, ip[:20]...)
+		b[8] = 0x45
+		b = append(b, d[:8]...)
+		put16(b, 2, csumFold(csumAdd(0, b)))
+		s.sendIP(protoICMP, dst, src, b)
+		return
+	}
+	s.udpData(src, sport, dst, dport, append([]byte(nil), d[8:n]...))
 }
 
-// udpData: one datagram from an app (a TUN packet, or hev-socks5-tunnel's UDP ASSOCIATE via hevsocks.go).
+// udpData: one datagram from an app.
 func (s *netStack) udpData(src uint32, sport int, dst uint32, dport int, data []byte) {
 	// DNS goes to the DNS proxy, except DNS sent to the VPN server itself: that is a hotspot guest's AJKDNS / DNS2 /
 	// VDNS tunnel and must reach the server untouched (direct, below)
@@ -443,22 +661,67 @@ func (s *netStack) closeUDP(idleSince time.Time) {
 
 // sendUDP sends a UDP datagram to the device (to = app side).
 func (s *netStack) sendUDP(fromIP uint32, fromPort int, toIP uint32, toPort int, data []byte) {
-	if socksUDPReply(s, fromIP, fromPort, toIP, toPort, data) { // hev mode: the answer goes to its SOCKS5 association
+	n := 8 + len(data)
+	if n > 65515 {
 		return
 	}
-	n := len(data)
-	b := make([]byte, 28+n)
-	ipHeader(b, 28+n, s.nextID(), protoUDP, fromIP, toIP)
-	put16(b, 20, fromPort)
-	put16(b, 22, toPort)
-	put16(b, 24, 8+n)
-	copy(b[28:], data)
-	c := transportChecksum(b, protoUDP, fromIP, toIP, 8+n)
+	d := make([]byte, 20+n) // the checksum helper wants the segment at offset 20
+	put16(d, 20, fromPort)
+	put16(d, 22, toPort)
+	put16(d, 24, n)
+	copy(d[28:], data)
+	c := transportChecksum(d, protoUDP, fromIP, toIP, n)
 	if c == 0 {
 		c = 0xffff
 	}
-	put16(b, 26, c)
-	s.sink(b)
+	put16(d, 26, c)
+	s.sendIP(protoUDP, fromIP, toIP, d[20:])
+}
+
+// sendIP: larger than the MTU goes in pieces, the interface drops bigger packets.
+func (s *netStack) sendIP(proto int, from, to uint32, d []byte) {
+	id := s.nextID()
+	if len(d)+20 <= tunMTU {
+		v := make([]byte, tunHead+20+len(d))
+		ipHeader(v[tunHead:], 20+len(d), id, proto, from, to)
+		copy(v[tunHead+20:], d)
+		s.out(v)
+		return
+	}
+	const most = (tunMTU - 20) &^ 7
+	for off := 0; off < len(d); off += most {
+		x := d[off:min(off+most, len(d))]
+		more := 0
+		if off+len(x) < len(d) {
+			more = 0x2000
+		}
+		v := make([]byte, tunHead+20+len(x))
+		ipHeaderFrag(v[tunHead:], 20+len(x), id, more|off/8, proto, from, to)
+		copy(v[tunHead+20:], x)
+		s.out(v)
+	}
+}
+
+// noV6: IPv6 is not carried (the VPN takes all of it, so nothing leaks). "Unreachable" makes apps use IPv4 at once.
+func (s *netStack) noV6(p []byte) {
+	if len(p) < 40 || p[6] == 58 || p[24] == 0xff || binary.BigEndian.Uint64(p[8:])|binary.BigEndian.Uint64(p[16:]) == 0 {
+		return // never an answer to ICMPv6, multicast or an address that is still being set up
+	}
+	orig := p[:min(len(p), 1232)]
+	v := make([]byte, tunHead+48+len(orig))
+	b := v[tunHead:]
+	b[0], b[6], b[7] = 0x60, 58, 64
+	put16(b, 4, 8+len(orig))
+	copy(b[8:], p[24:40])
+	copy(b[24:], p[8:24])
+	b[40] = 1
+	if p[6] == protoUDP {
+		b[41] = 4
+	}
+	copy(b[48:], orig)
+	acc := csumAdd(uint32(8+len(orig))+58, b[8:40])
+	put16(b, 42, csumFold(csumAdd(acc, b[40:])))
+	s.out(v)
 }
 
 // ------------------------------------------------------------------ UDP flows

@@ -20,7 +20,7 @@ import (
 // Swift side: ios_overlay/PacketTunnel/PacketTunnelProvider.swift (the VPN) and ios_overlay/Runner/VpnBridge.swift (ping).
 
 // Version of the Go core (shown in logs).
-const Version = "1.4.27-go"
+const Version = "1.4.28-go"
 
 // PacketFlow is implemented in Swift by the packet tunnel provider. WritePackets receives a batch of IPv4 packets
 // for the device, each one prefixed with its length (2 bytes, big endian). The batch is only valid during the call.
@@ -31,6 +31,7 @@ type PacketFlow interface {
 // Engine is one VPN session inside the network extension.
 type Engine struct {
 	cfg    *tunnelConfig
+	raw    string // cfg as it came
 	flow   PacketFlow
 	client *ajkClient
 	stack  *netStack
@@ -43,6 +44,8 @@ type Engine struct {
 	routesLate bool // the server's address came after the first tunnel settings, or is another one now
 	guard      *netGuard
 	verifying  atomic.Bool // Verify decides about the server right now
+	switching  atomic.Int32 // SwitchServer runs: a new server is tested next to the old one
+	turn       atomic.Int64 // counts the choices of a server while the VPN runs: the newest one counts
 	offline    atomic.Bool // iOS says there is no network at all
 	quiet      time.Time   // replaceDead: only used by the guard
 	pinned  []uint32 // the VPN server's IPv4 addresses: always direct (see directSet.pinned)
@@ -74,14 +77,14 @@ func SetDevice(id, name string) { setDevice(id, name) }
 // NewEngine parses the tunnel configuration (providerConfiguration["config"]).
 func NewEngine(configJSON string, flow PacketFlow) (*Engine, error) {
 	memOnce.Do(func() {
-		debug.SetMemoryLimit(32 << 20) // hev-socks5-tunnel (C) lives in the same ~50 MB
+		debug.SetMemoryLimit(32 << 20) // the Swift side and the packet engine's buffers live in the same ~50 MB
 		debug.SetGCPercent(60)
 	})
 	cfg, err := decodeConfig(configJSON)
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{cfg: cfg, smart: decodeSmart(configJSON), bad: map[string]time.Time{}, serverID: cfg.ServerID, flow: flow, outWake: make(chan struct{}, 1), stopOut: make(chan struct{})}, nil
+	return &Engine{cfg: cfg, raw: configJSON, smart: decodeSmart(configJSON), bad: map[string]time.Time{}, serverID: cfg.ServerID, flow: flow, outWake: make(chan struct{}, 1), stopOut: make(chan struct{})}, nil
 }
 
 // DnsServers is the comma separated list of IPv4 resolvers for the tunnel settings.
@@ -119,6 +122,10 @@ func (e *Engine) ServerName() string { return e.profile().Name }
 // hide replaces the server address in messages of a locked profile.
 func (e *Engine) hide(msg string) string {
 	p := e.profile()
+	return hideServer(&p, msg)
+}
+
+func hideServer(p *Profile, msg string) string {
 	if !p.Lock {
 		return msg
 	}
@@ -174,6 +181,10 @@ func (e *Engine) newSession(p Profile) (*ajkClient, error) {
 	c := newClient(p)
 	c.setCongestion(cfg.Congestion)
 	c.setMux(cfg.Mux, cfg.MuxSessions) // XTCP / XUDP: app connections share a few warm tunnels
+	if p.isVayDns() {
+		c.vayKept.Store(true)
+		vayKeep(&c.p)
+	}
 	return c, nil
 }
 
@@ -354,6 +365,8 @@ func (e *Engine) Verify() error {
 	if c == nil || st == nil {
 		return nil
 	}
+	turn := e.turn.Load()
+	mine := func() bool { return !e.stopped.Load() && e.turn.Load() == turn } // else SwitchServer decides now
 	e.verifying.Store(true)
 	defer e.verifying.Store(false)
 	p := e.profile()
@@ -364,7 +377,7 @@ func (e *Engine) Verify() error {
 				clockSync(true, 3*time.Second)
 			}
 			time.Sleep(400 * time.Millisecond)
-			if e.stopped.Load() {
+			if !mine() {
 				return nil
 			}
 			c.resetPool() // what was opened first may hang on a network that was not ready: before, all apps waited on it
@@ -373,7 +386,7 @@ func (e *Engine) Verify() error {
 			return nil
 		}
 		e.mu.Lock()
-		here := e.running && e.client == c
+		here := e.running && e.client == c && e.turn.Load() == turn
 		e.mu.Unlock()
 		if !here || st.downBytes.Load() > st.directDown.Load() { // stopped, or apps are already receiving through it
 			return nil
@@ -384,10 +397,10 @@ func (e *Engine) Verify() error {
 	}
 	if e.smartOn() { // Smart connect: the VPN stays up and moves to a server that works
 		e.markBad()
-		if s := e.findBest(); s != nil && e.switchTo(s) {
+		if s := e.findBest(); s != nil && e.switchTo(s, turn) {
 			return nil
 		}
-		if e.stopped.Load() {
+		if !mine() {
 			return nil
 		}
 	}
@@ -398,7 +411,7 @@ func (e *Engine) Verify() error {
 	return ajkErr(e.hide(last.Error() + hint))
 }
 
-// WarpOn: Cloudflare WARP carries this session (the tunnel then uses TunAddress / TunMtu / WARP's DNS, no hev).
+// WarpOn: Cloudflare WARP carries this session (the tunnel then uses TunAddress / TunMtu / WARP's DNS).
 func (e *Engine) WarpOn() bool { e.mu.Lock(); defer e.mu.Unlock(); return e.warp != nil }
 
 // TunAddress: the device address for the tunnel settings (WARP's own address while WARP is on).
@@ -546,6 +559,24 @@ func (e *Engine) Start() {
 	st.warmDNS(dns)
 }
 
+// StartTun: AjakTun (tundev.go, tcpflow.go, netstack.go) reads and writes the VPN interface itself from now on. fd = TunFd().
+// false = that is not possible here (or WARP is on, which takes the packets as they are): the provider moves the packets with packetFlow
+// then, through the same engine.
+func (e *Engine) StartTun(fd int, watch TunWatcher) bool {
+	st := e.currentStack()
+	if st == nil || fd < 0 {
+		return false
+	}
+	return st.start(fd, tunHeadLen, func() {
+		if watch != nil {
+			watch.TunGone()
+		}
+	}) == nil
+}
+
+// TunWatcher hears that the interface was taken away while the VPN runs.
+type TunWatcher interface{ TunGone() }
+
 // InputPacket hands one IPv4 packet from the device (packetFlow.readPackets) to the stack.
 func (e *Engine) InputPacket(pkt []byte) {
 	if w := e.currentWarp(); w != nil {
@@ -583,11 +614,12 @@ func (e *Engine) InputPackets(batch []byte) {
 	for len(b) >= 2 {
 		n := int(binary.BigEndian.Uint16(b))
 		if n == 0 || len(b) < 2+n {
-			return
+			break
 		}
-		st.input(b[2 : 2+n : 2+n])
+		st.feed(b[2 : 2+n : 2+n])
 		b = b[2+n:]
 	}
+	st.settle()
 }
 
 func (e *Engine) currentStack() *netStack {
@@ -678,7 +710,8 @@ func (e *Engine) startGuard() {
 	now := func() *ajkClient { e.mu.Lock(); defer e.mu.Unlock(); return e.client }
 	g := &netGuard{online: func() bool { return !e.offline.Load() }}
 	g.alive = func() bool { e.mu.Lock(); defer e.mu.Unlock(); return e.running && e.guard == g }
-	g.busy = e.verifying.Load
+	g.switching = func() bool { return e.switching.Load() > 0 }
+	g.busy = func() bool { return e.verifying.Load() || g.switching() }
 	g.reset = func() {
 		c := now()
 		if c == nil {
@@ -690,7 +723,6 @@ func (e *Engine) startGuard() {
 			return
 		}
 		st.networkChanged(true) // mux tunnels, DNS; app connections are reset so apps reconnect at once
-		socksReset(st)          // hev mode: app connections of the old path
 	}
 	if w != nil {
 		g.up, g.down = w.upBytes.Load, w.downBytes.Load

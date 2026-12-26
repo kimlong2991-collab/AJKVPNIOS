@@ -88,7 +88,11 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
             }
             // no reply in time: the interface counters (3 s without any reply = the channel is dead this session)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { _ = once(fallback) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if !self.lastReplyRecent { self.ipcFails += 1 } }
+            // (not when the app was in the background meanwhile: nothing can arrive there, and the channel was then given up for nothing)
+            let asked = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                if !self.lastReplyRecent && Date().timeIntervalSince(asked) < 4 { self.ipcFails += 1 }
+            }
         } else if st == .disconnected && lastError == nil, #available(iOS 16.0, *) {
             resetTraffic()
             m.connection.fetchLastDisconnectError { [weak self] err in
@@ -200,6 +204,34 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
         return true
     }
 
+    /// app: started from the app, with exactly the configuration it has just written. exact: this very server, Smart connect does not choose.
+    private static func options(_ exact: Bool) -> [String: NSObject] {
+        exact ? ["app": NSNumber(value: true), "exact": NSNumber(value: true)] : ["app": NSNumber(value: true)]
+    }
+
+    /// Another server while the VPN is on: the extension tests it next to the old one and changes over, the VPN stays up. Answers the id of
+    /// the server in use then, "" = not possible like this (the app then stops the VPN and starts it again).
+    private func change(_ json: String, tries: Int = 0, result: @escaping FlutterResult) {
+        guard !ipcDead, let m = manager, m.connection.status == .connected, let session = m.connection as? NETunnelProviderSession,
+              let msg = try? JSONSerialization.data(withJSONObject: ["switch": json]) else { result(""); return }
+        if !lastReplyRecent {                               // the app was just opened: does the extension answer? 1.5 s at most
+            if tries >= 15 { result(""); return }
+            if tries == 0 { push() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.change(json, tries: tries + 1, result: result) }
+            return
+        }
+        lastError = nil
+        do {
+            try session.sendProviderMessage(msg) { data in
+                let o = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+                DispatchQueue.main.async {
+                    if let e = o["error"] as? String { result(FlutterError(code: "vpn", message: e, details: nil)) }
+                    else { result(o["server"] as? String ?? "") }
+                }
+            }
+        } catch { result("") }
+    }
+
     private func connect(_ json: String, name: String, exact: Bool, tries: Int = 0, result: @escaping FlutterResult) {
         if saving && tries < 30 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.connect(json, name: name, exact: exact, tries: tries + 1, result: result) }
@@ -210,7 +242,7 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
         // (it was changed or removed in Settings), the normal way below reads it again.
         if let m = manager, m.isEnabled, m.connection.status == .disconnected, !apply(m, json, name) {
             do {
-                try m.connection.startVPNTunnel(options: exact ? ["exact": NSNumber(value: true)] : nil)
+                try m.connection.startVPNTunnel(options: VpnBridge.options(exact))
                 result(true)
                 return
             } catch {}
@@ -219,7 +251,7 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
             guard let self = self, let m = m else { result(FlutterError(code: "vpn", message: "VPN unavailable", details: nil)); return }
             let start: () -> Void = {
                 // exact: a server tapped in the app, Smart connect does not choose another one
-                do { try m.connection.startVPNTunnel(options: exact ? ["exact": NSNumber(value: true)] : nil); result(true) }
+                do { try m.connection.startVPNTunnel(options: VpnBridge.options(exact)); result(true) }
                 catch { result(FlutterError(code: "vpn", message: error.localizedDescription, details: nil)) }
             }
             // same server and settings as last time: nothing to write, start at once
@@ -296,6 +328,7 @@ final class VpnBridge: NSObject, FlutterStreamHandler {
         let a = call.arguments as? [String: Any] ?? [:]
         switch call.method {
         case "connect": connect(a["config"] as? String ?? "", name: a["name"] as? String ?? "", exact: a["exact"] as? Bool ?? false, result: result)
+        case "switch": change(a["config"] as? String ?? "", result: result)
         case "prepare": prepare(a["config"] as? String ?? "", name: a["name"] as? String ?? "", result: result)
         case "disconnect": manager?.connection.stopVPNTunnel(); whenDown(40, result)
         case "ping":

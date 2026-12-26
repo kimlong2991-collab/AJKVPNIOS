@@ -1,13 +1,11 @@
 package ajkcore
 
 import (
-	"errors"
 	"math"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -85,7 +83,7 @@ type dnsStream struct {
 	tag   string
 	qtype int
 	chunk int
-	udp   *net.UDPConn
+	hub   *dnsHub // the UDP ports, shared by all sessions
 	m     monitor
 	wake  *wakeFlag
 
@@ -155,12 +153,6 @@ func newDnsStream(p *Profile) (*dnsStream, error) {
 	if err != nil {
 		return nil, ajkErr("bad DNS resolver address")
 	}
-	conn, err := net.DialUDP("udp", nil, ua)
-	if err != nil {
-		return nil, ajkErr("DNS socket failed: " + describeNetErr(err))
-	}
-	_ = conn.SetReadBuffer(1 << 20)
-	d.udp = conn
 	d.sid = randBytes(4)
 	t := nowSec()
 	d.late = map[int][]byte{}
@@ -174,7 +166,9 @@ func newDnsStream(p *Profile) (*dnsStream, error) {
 	d.pollRtt, d.pollMin = -1, -1
 	d.pipe = dsPipe0
 	d.lastRx, d.lastAck, d.epStart, d.lastAct = t, t, t, t
-	go d.recvLoop()
+	if d.hub, err = joinHub(ua, d); err != nil {
+		return nil, ajkErr("DNS socket failed: " + describeNetErr(err))
+	}
 	go d.sendLoop()
 	return d, nil
 }
@@ -359,8 +353,8 @@ func (d *dnsStream) query(txid int, qname []byte) ([]byte, error) {
 	return out, nil
 }
 
-// parseAnswer returns the AJK packet text from the first usable answer, or nil when the DNS answer is not ours.
-func (d *dnsStream) parseAnswer(b []byte) []byte {
+// dsParseAnswer returns the AJK packet text from the first usable answer, or nil when the DNS answer is not ours.
+func dsParseAnswer(b []byte, qtype int) []byte {
 	if len(b) < 12 {
 		return nil
 	}
@@ -389,7 +383,7 @@ func (d *dnsStream) parseAnswer(b []byte) []byte {
 		if end > len(b) {
 			end = len(b)
 		}
-		if typ == qtTXT && d.qtype == qtTXT && off < end {
+		if typ == qtTXT && qtype == qtTXT && off < end {
 			var txt []byte
 			for o := off; o < end; {
 				n := int(b[o])
@@ -403,10 +397,10 @@ func (d *dnsStream) parseAnswer(b []byte) []byte {
 				return txt
 			}
 		}
-		if typ == qtDNSKEY && d.qtype == qtDNSKEY && off+4 < end && int(b[off+2]) == dnskeyProto && int(b[off+3]) == dnskeyAlgo {
+		if typ == qtDNSKEY && qtype == qtDNSKEY && off+4 < end && int(b[off+2]) == dnskeyProto && int(b[off+3]) == dnskeyAlgo {
 			return append([]byte(nil), b[off+4:end]...)
 		}
-		if typ == qtNULL && d.qtype == qtNULL && off < end {
+		if typ == qtNULL && qtype == qtNULL && off < end {
 			return append([]byte(nil), b[off:end]...)
 		}
 		off = end
@@ -1057,7 +1051,7 @@ func (d *dnsStream) sendOut(o dsOut) {
 		d.fail(err)
 		return
 	}
-	_, _ = d.udp.Write(wire)
+	d.hub.ports.send(wire)
 }
 
 func (d *dnsStream) sendLoop() {
@@ -1075,50 +1069,6 @@ func (d *dnsStream) sendLoop() {
 		}
 		d.wake.wait(15 * time.Millisecond)
 	}
-}
-
-func (d *dnsStream) recvLoop() {
-	buf := make([]byte, 4096)
-	for {
-		n, err := d.udp.Read(buf)
-		if err != nil {
-			d.m.mu.Lock()
-			c := d.closed
-			d.m.mu.Unlock()
-			if !c {
-				if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EINTR) {
-					time.Sleep(100 * time.Millisecond) // ICMP unreachable: keep going
-					continue
-				}
-				d.fail(ajkErr("DNS receive failed: " + describeNetErr(err)))
-			}
-			return
-		}
-		d.handle(buf[:n])
-	}
-}
-
-func (d *dnsStream) handle(b []byte) {
-	if len(b) < 2 {
-		return
-	}
-	txt := d.parseAnswer(b)
-	if txt == nil {
-		return
-	}
-	raw := txt
-	if d.qtype != qtNULL {
-		var err error
-		if raw, err = base64Decode(txt); err != nil {
-			return
-		}
-	}
-	p, err := dsParsePkt(raw)
-	if err != nil {
-		return
-	}
-	d.onPacket(p, u16(b, 0))
-	d.wake.set()
 }
 
 // ------------------------------------------------------------------ stream
@@ -1189,5 +1139,5 @@ func (d *dnsStream) close() {
 		d.sendOut(dsOut{pkt: fin, txid: -1})
 	}
 	d.wake.set()
-	time.AfterFunc(50*time.Millisecond, func() { d.udp.Close() })
+	d.hub.leave(d)
 }

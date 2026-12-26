@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -819,6 +818,7 @@ type vayKcp struct {
 	acklist                   []kcpAck
 	buffer                    []byte
 	out                       [][]byte
+	pace                      vayPace
 }
 
 func newVayKcp(conv uint32, mtu int) *vayKcp {
@@ -826,7 +826,7 @@ func newVayKcp(conv uint32, mtu int) *vayKcp {
 		mtu = kcpOverhead + 1
 	}
 	return &vayKcp{conv: conv, mtu: mtu, mss: mtu - kcpOverhead, rxRto: kcpRtoDef, sndWnd: 32, rcvWnd: kcpWndRcv,
-		rmtWnd: kcpWndRcv, tsFlush: kcpInterval, buffer: make([]byte, 0, mtu)}
+		rmtWnd: kcpWndRcv, tsFlush: kcpInterval, buffer: make([]byte, 0, mtu), pace: vayPace{lim: vayPaceStart}}
 }
 
 func (k *vayKcp) setWindow(snd, rcv int) {
@@ -992,6 +992,8 @@ func (k *vayKcp) parseData(seg *kcpSeg) {
 		}
 	}
 	if !repeat {
+		k.pace.segs++
+		k.pace.bytes += len(seg.data)
 		k.rcvBuf = append(k.rcvBuf, nil)
 		copy(k.rcvBuf[insertAt+1:], k.rcvBuf[insertAt:])
 		k.rcvBuf[insertAt] = seg
@@ -1031,6 +1033,7 @@ func (k *vayKcp) input(data []byte) bool {
 		case kcpCmdAck:
 			if k.current-ts >= 0 {
 				k.updateAck(k.current - ts)
+				k.pace.sample(k.current-ts, k.current)
 			}
 			k.parseAck(sn)
 			k.shrinkBuf()
@@ -1056,11 +1059,80 @@ func (k *vayKcp) input(data []byte) bool {
 	if flag {
 		k.parseFastack(maxack, latestTs)
 	}
+	k.pace.step(k.current)
 	return true
 }
 
+// vayPace decides how much the server may have under way. KCP has no congestion control of its own: with the full window (2 MB) a weak link's
+// queues ran over, most of it was lost and sent again, and nothing arrived for seconds. Now it is about twice what the link
+// carries in one round trip, measured all the time.
+type vayPace struct {
+	lim         int // segments
+	segs, bytes int // new ones since at
+	at          int32
+	rate        [16]float64 // segments per second, the last rounds
+	brate       [16]float64 // ... bytes
+	round       int
+	rtt, low    int32 // smallest round trip, and the smallest since lowAt
+	lowAt       int32
+}
+
+const (
+	vayPaceRound = 150
+	vayPaceMin   = 160
+	vayPaceStart = 512
+)
+
+func (p *vayPace) sample(rtt, now int32) {
+	rtt = max(rtt, 5)
+	if p.low == 0 || rtt < p.low {
+		p.low = rtt
+	}
+	if p.rtt == 0 || rtt < p.rtt {
+		p.rtt = rtt
+	}
+	if now-p.lowAt > 60_000 { // the way may have become longer: slowly, under load every sample is too long
+		p.rtt = min(p.low, p.rtt*5/4)
+		p.low, p.lowAt = 0, now
+	}
+}
+
+func (p *vayPace) step(now int32) {
+	d := now - p.at
+	if d < vayPaceRound {
+		return
+	}
+	segs, bytes := p.segs, p.bytes
+	p.segs, p.bytes, p.at = 0, 0, now
+	if segs < 12 || d > 1000 || p.rtt == 0 { // nearly idle: says nothing about the link
+		return
+	}
+	p.rate[p.round%len(p.rate)] = float64(segs) * 1000 / float64(d)
+	p.brate[p.round%len(p.rate)] = float64(bytes) * 1000 / float64(d)
+	p.round++
+	best := 0.0
+	for _, r := range p.rate {
+		best = max(best, r)
+	}
+	want := min(max(int(2*best*float64(p.rtt)/1000)+64, vayPaceMin), vayKcpRcvWindow)
+	p.lim = max(want, p.lim*9/10)
+}
+
+// streamWindow: what one of n busy streams may have waiting at the server: together about a third of a second. With 1 MB each, a new page
+// waited for several seconds behind a download.
+func (p *vayPace) streamWindow(n int) int {
+	best := 0.0
+	for _, r := range p.brate {
+		best = max(best, r)
+	}
+	if best == 0 {
+		return smuxMaxStreamBf
+	}
+	return min(max(int(best*(0.3+2*float64(p.rtt)/1000))/max(n, 1), smuxPeerWindow0), smuxMaxStreamBf)
+}
+
 func (k *vayKcp) wndUnused() int {
-	w := k.rcvWnd - k.rcvQueue.count()
+	w := min(k.rcvWnd, k.pace.lim) - k.rcvQueue.count()
 	if w < 0 {
 		w = 0
 	}
@@ -1242,6 +1314,7 @@ const (
 	vayIdleTimeout   = 30.0
 	vayKeepalive     = 2 * time.Second
 	vayHandshakeTime = 15.0
+	vayUnused        = 15   // seconds: nobody uses this tunnel and it is not the VPN's
 	vayDead          = 20.0 // nothing at all (not even an ack for our 2 s keepalive) for this long: the tunnel is dead
 )
 
@@ -1478,10 +1551,12 @@ type vaySmuxSession struct {
 	lastRcv float64
 	wmu     sync.Mutex
 	inBuf   []byte
+	kept    func() bool // the VPN runs through it
+	busy    map[*vaySmuxStream]float64
 }
 
-func newVaySmuxSession(kcp *vayKcpConn, send, recv *noiseCipher) *vaySmuxSession {
-	s := &vaySmuxSession{kcp: kcp, tx: send, rx: recv, streams: map[uint32]*vaySmuxStream{}, nextID: 1, lastRcv: nowSec()}
+func newVaySmuxSession(kcp *vayKcpConn, send, recv *noiseCipher, kept func() bool) *vaySmuxSession {
+	s := &vaySmuxSession{kcp: kcp, tx: send, rx: recv, streams: map[uint32]*vaySmuxStream{}, nextID: 1, lastRcv: nowSec(), kept: kept}
 	go func() { _ = s.recvLoop(); s.close() }()
 	go func() { _ = s.keepaliveLoop(); s.close() }()
 	go func() { s.watchdogLoop(); s.close() }()
@@ -1491,6 +1566,26 @@ func newVaySmuxSession(kcp *vayKcpConn, send, recv *noiseCipher) *vaySmuxSession
 func (s *vaySmuxSession) isClosed() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.closed }
 
 func (s *vaySmuxSession) streamCount() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.streams) }
+
+// streamWindow: how much the server may send ahead on st, which has just got data.
+func (s *vaySmuxSession) streamWindow(st *vaySmuxStream) int {
+	now := nowSec()
+	s.mu.Lock()
+	if s.busy == nil {
+		s.busy = map[*vaySmuxStream]float64{}
+	}
+	s.busy[st] = now
+	for x, at := range s.busy {
+		if now-at > 1 {
+			delete(s.busy, x)
+		}
+	}
+	n := len(s.busy)
+	s.mu.Unlock()
+	s.kcp.m.mu.Lock()
+	defer s.kcp.m.mu.Unlock()
+	return s.kcp.kcp.pace.streamWindow(n)
+}
 
 func (s *vaySmuxSession) close() {
 	s.mu.Lock()
@@ -1662,10 +1757,16 @@ func (s *vaySmuxSession) keepaliveLoop() error {
 }
 
 // watchdogLoop is independent of the writers (which can block on a full send window): closes a tunnel that hears nothing.
+// One that nobody uses any more (left over from a ping test) only takes bandwidth from the VPN's own tunnel: closed too.
 func (s *vaySmuxSession) watchdogLoop() {
-	for !s.isClosed() {
+	for unused := 0; !s.isClosed(); {
 		time.Sleep(time.Second)
 		if s.kcp.quietSeconds() > vayDead {
+			return
+		}
+		if s.streamCount() > 0 || s.kept() {
+			unused = 0
+		} else if unused++; unused > vayUnused {
 			return
 		}
 	}
@@ -1679,6 +1780,10 @@ type vaySmuxStream struct {
 	chunks                   fifo[[]byte]
 	cur                      []byte
 	numRead, incr            int
+	readAt                   float64
+	window                   int
+	told                     int // the window the server knows
+	telling                  bool
 	finFlag, closedFlag      bool
 	numWritten, peerConsumed int
 	peerWindow               int
@@ -1726,19 +1831,40 @@ func (st *vaySmuxStream) read(max int) ([]byte, error) {
 	st.cur = st.cur[n:]
 	st.numRead += n
 	st.incr += n
-	notify := -1
-	if st.incr >= smuxMaxStreamBf/4 || st.numRead == n {
-		notify = st.numRead
-		st.incr = 0
+	now := nowSec()
+	if st.window == 0 || now-st.readAt > 0.25 {
+		st.readAt = now
+		st.window = st.sess.streamWindow(st)
+	}
+	first := st.numRead == n
+	if (first || st.incr >= st.told/4) && !st.telling {
+		st.telling = true
+		go st.tell()
 	}
 	st.m.mu.Unlock()
-	if notify >= 0 {
-		u := make([]byte, 8)
-		binary.LittleEndian.PutUint32(u[0:], uint32(notify))
-		binary.LittleEndian.PutUint32(u[4:], smuxMaxStreamBf)
-		go func() { _ = st.sess.writeFrame(smuxUpd, st.id, u) }()
-	}
 	return out, nil
+}
+
+// tell: how much was read, and the window from there on. One at a time and always the newest numbers. The next one is due after a quarter of
+// the window the server KNOWS: it never waits for one that will not come.
+func (st *vaySmuxStream) tell() {
+	for {
+		st.m.mu.Lock()
+		read, win := st.numRead, st.window
+		st.incr, st.told = 0, win
+		st.m.mu.Unlock()
+		u := make([]byte, 8)
+		binary.LittleEndian.PutUint32(u[0:], uint32(read))
+		binary.LittleEndian.PutUint32(u[4:], uint32(win))
+		err := st.sess.writeFrame(smuxUpd, st.id, u)
+		st.m.mu.Lock()
+		if err != nil || st.closedFlag || st.incr < st.told/4 {
+			st.telling = false
+			st.m.mu.Unlock()
+			return
+		}
+		st.m.mu.Unlock()
+	}
 }
 
 // write sends everything, honouring the peer's window.
@@ -1801,13 +1927,8 @@ type vayLink interface {
 }
 
 // vayUDPLink is plain UDP DNS. IPv4 first, then IPv6 (NAT64 synthesized addresses on IPv6-only mobile data).
-type vayUDPLink struct {
-	c      *net.UDPConn
-	mu     sync.Mutex
-	closed bool
-}
-
-func newVayUDPLink(host string, port int, onResp func([]byte), onFail func()) (*vayUDPLink, error) {
+// Several ports in turn, changed all the time (udpports.go); the server knows its client by the id in the packets.
+func newVayUDPLink(host string, port int, onResp func([]byte)) (vayLink, error) {
 	h := stripBrackets(host)
 	var ips []net.IP
 	if ip := net.ParseIP(h); ip != nil {
@@ -1834,64 +1955,12 @@ func newVayUDPLink(host string, port int, onResp func([]byte), onFail func()) (*
 	if len(order) == 0 {
 		return nil, ajkErr("VDNS: cannot resolve " + h)
 	}
-	var conn *net.UDPConn
 	for _, ip := range order {
-		c, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: ip, Port: port})
-		if err == nil {
-			conn = c
-			break
+		if l, err := newUDPPorts(&net.UDPAddr{IP: ip, Port: port}, func(b []byte) { onResp(append([]byte(nil), b...)) }); err == nil {
+			return l, nil
 		}
 	}
-	if conn == nil {
-		return nil, ajkErr("VDNS: cannot reach the resolver")
-	}
-	_ = conn.SetReadBuffer(4 << 20)
-	_ = conn.SetWriteBuffer(1 << 20)
-	l := &vayUDPLink{c: conn}
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, err := conn.Read(buf)
-			if n > 0 {
-				onResp(append([]byte(nil), buf[:n]...))
-				continue
-			}
-			if err != nil {
-				l.mu.Lock()
-				c := l.closed
-				l.mu.Unlock()
-				if c {
-					return
-				}
-				if errors.Is(err, syscall.ECONNREFUSED) { // ICMP unreachable: keep going
-					time.Sleep(100 * time.Millisecond)
-					continue
-				}
-				onFail()
-				return
-			}
-		}
-	}()
-	return l, nil
-}
-
-func (l *vayUDPLink) send(q []byte) {
-	l.mu.Lock()
-	c := l.closed
-	l.mu.Unlock()
-	if !c {
-		_, _ = l.c.Write(q)
-	}
-}
-
-func (l *vayUDPLink) close() {
-	l.mu.Lock()
-	was := l.closed
-	l.closed = true
-	l.mu.Unlock()
-	if !was {
-		l.c.Close()
-	}
+	return nil, ajkErr("VDNS: cannot reach the resolver")
 }
 
 // vayDotLink is DNS over TLS (tls://host[:853]): 2-byte length + message.
@@ -2074,8 +2143,9 @@ func (t *vayTunnel) close() {
 	t.link.close()
 }
 
-// vayConnect builds a tunnel. target: "host[:port]" (UDP), "tls://host[:port]" (DoT) or "https://..." (DoH).
-func vayConnect(domainStr, record, pubkey, target string) (*vayTunnel, error) {
+// vayConnect builds a tunnel. target: "host[:port]" (UDP), "tls://host[:port]" (DoT) or "https://..." (DoH). kept: the VPN uses this server.
+// opening gets the connection before the handshake: closing it ends the waiting.
+func vayConnect(domainStr, record, pubkey, target string, kept func() bool, opening func(*vayKcpConn)) (*vayTunnel, error) {
 	domain, err := vdParseName(domainStr)
 	if err != nil {
 		return nil, err
@@ -2094,6 +2164,7 @@ func vayConnect(domainStr, record, pubkey, target string) (*vayTunnel, error) {
 	}
 	cid := randBytes(vayClientIDLen)
 	kcp := newVayKcpConn(randU32(), mtu)
+	opening(kcp)
 	var pmu sync.Mutex
 	polls := 0
 	var lastData time.Time // guarded by pmu
@@ -2149,7 +2220,7 @@ func vayConnect(domainStr, record, pubkey, target string) (*vayTunnel, error) {
 		if !ok {
 			err = ajkErr("bad VDNS resolver")
 		} else {
-			link, err = newVayUDPLink(h, port, onResp, onFail)
+			link, err = newVayUDPLink(h, port, onResp)
 		}
 	}
 	if err != nil {
@@ -2233,16 +2304,27 @@ func vayConnect(domainStr, record, pubkey, target string) (*vayTunnel, error) {
 		link.close()
 		return nil, err
 	}
-	sess := newVaySmuxSession(kcp, send, recv)
+	sess := newVaySmuxSession(kcp, send, recv, kept)
 	return &vayTunnel{session: sess, kcp: kcp, link: link}, nil
 }
 
-// vayDns: shared tunnels keyed by server, one smux stream per connection.
-var vayDns = struct {
-	dial    sync.Mutex
+// vaySlot is one server's shared tunnel, one smux stream per connection. Only those who want THIS server wait while it is opened: a dead one
+// takes 15 s to give up, and held up every other server before.
+type vaySlot struct {
+	open sync.Mutex
+
 	mu      sync.Mutex
-	tunnels map[string]*vayTunnel
-}{tunnels: map[string]*vayTunnel{}}
+	tunnel  *vayTunnel
+	opening *vayKcpConn
+	dropped bool
+	over    bool // ... and nobody needs it any more: do not open another one
+}
+
+var vayDns = struct {
+	mu    sync.Mutex
+	slots map[string]*vaySlot
+	kept  map[string]int // servers of a running VPN
+}{slots: map[string]*vaySlot{}, kept: map[string]int{}}
 
 func vayTarget(p *Profile) string {
 	if r := strings.TrimSpace(p.Resolver); r != "" {
@@ -2255,28 +2337,57 @@ func vayTarget(p *Profile) string {
 	return a + ":" + strconv.Itoa(p.Port)
 }
 
+func vayKey(p *Profile) string {
+	return p.Host + "|" + p.PubKey + "|" + p.DnsType + "|" + vayTarget(p)
+}
+
+// vayKeep: a VPN runs through this server, its tunnel stays open. All others (ping tests) end when nobody has used them for a while.
+func vayKeep(p *Profile) {
+	vayDns.mu.Lock()
+	vayDns.kept[vayKey(p)]++
+	vayDns.mu.Unlock()
+}
+
+// vayRelease: that VPN ended or moved to another server. Only this server's tunnel is closed.
+func vayRelease(p *Profile) {
+	k := vayKey(p)
+	vayDns.mu.Lock()
+	vayDns.kept[k]--
+	var s *vaySlot
+	if vayDns.kept[k] <= 0 {
+		delete(vayDns.kept, k)
+		s = vayDns.slots[k]
+		delete(vayDns.slots, k)
+	}
+	vayDns.mu.Unlock()
+	if s != nil {
+		s.drop(true)
+	}
+}
+
+func vayIsKept(key string) bool {
+	vayDns.mu.Lock()
+	defer vayDns.mu.Unlock()
+	return vayDns.kept[key] > 0
+}
+
 func vayOpen(p *Profile) (*vaySmuxStream, error) {
-	key := p.Host + "|" + p.PubKey + "|" + p.DnsType + "|" + vayTarget(p)
-	for attempt := 0; attempt < 2; attempt++ {
-		vayDns.dial.Lock()
+	key := vayKey(p)
+	for attempt := 0; attempt < 3; attempt++ {
 		vayDns.mu.Lock()
-		t := vayDns.tunnels[key]
-		vayDns.mu.Unlock()
-		if t == nil || !t.alive() {
-			if t != nil {
-				t.close()
-			}
-			nt, err := vayConnect(p.Host, p.DnsType, p.PubKey, vayTarget(p))
-			if err != nil {
-				vayDns.dial.Unlock()
-				return nil, err
-			}
-			t = nt
-			vayDns.mu.Lock()
-			vayDns.tunnels[key] = t
-			vayDns.mu.Unlock()
+		s := vayDns.slots[key]
+		if s == nil {
+			s = &vaySlot{}
+			vayDns.slots[key] = s
 		}
-		vayDns.dial.Unlock()
+		vayDns.mu.Unlock()
+		t, err := s.get(p, key)
+		if err != nil {
+			return nil, err
+		}
+		if t == nil { // the network changed meanwhile: from the start
+			continue
+		}
 		st, err := t.session.openStream()
 		if err == nil {
 			return st, nil
@@ -2287,27 +2398,94 @@ func vayOpen(p *Profile) (*vaySmuxStream, error) {
 		if t.alive() { // never tear down a working tunnel
 			return nil, err
 		}
-		vayDns.mu.Lock()
-		if vayDns.tunnels[key] == t {
-			delete(vayDns.tunnels, key)
-		}
-		vayDns.mu.Unlock()
 		t.close()
-		if attempt == 1 {
-			return nil, err
-		}
 	}
 	return nil, ajkErr("VDNS: cannot open stream")
 }
 
-// vayReset drops every tunnel (network change / disconnect); the next open builds a fresh one.
+// get: the server's tunnel, opened when there is none. nil, nil = dropped meanwhile.
+func (s *vaySlot) get(p *Profile, key string) (*vayTunnel, error) {
+	s.open.Lock()
+	defer s.open.Unlock()
+	s.mu.Lock()
+	t, dropped, over := s.tunnel, s.dropped, s.over
+	s.mu.Unlock()
+	if over {
+		return nil, ajkErr("VDNS: closed")
+	}
+	if dropped {
+		return nil, nil
+	}
+	if t != nil {
+		if t.alive() {
+			return t, nil
+		}
+		t.close()
+	}
+	n, err := vayConnect(p.Host, p.DnsType, p.PubKey, vayTarget(p), func() bool { return vayIsKept(key) }, func(k *vayKcpConn) {
+		s.mu.Lock()
+		s.opening = k
+		gone := s.dropped
+		s.mu.Unlock()
+		if gone {
+			k.close()
+		}
+	})
+	s.mu.Lock()
+	s.opening = nil
+	s.tunnel = n
+	dropped, over = s.dropped, s.over
+	s.mu.Unlock()
+	if dropped {
+		if n != nil {
+			n.close()
+		}
+		if over {
+			return nil, ajkErr("VDNS: closed")
+		}
+		return nil, nil
+	}
+	return n, err
+}
+
+// drop closes the tunnel, also one that is just being opened. Never waits. over = the VPN or the test ended, else those who wait open a new one.
+func (s *vaySlot) drop(over bool) {
+	s.mu.Lock()
+	s.dropped, s.over = true, over
+	t, k := s.tunnel, s.opening
+	s.mu.Unlock()
+	if k != nil {
+		k.close()
+	}
+	if t != nil {
+		t.close()
+	}
+}
+
+// vayReset drops every tunnel (network change); the next open builds a fresh one.
 func vayReset() {
 	vayDns.mu.Lock()
-	all := vayDns.tunnels
-	vayDns.tunnels = map[string]*vayTunnel{}
+	all := vayDns.slots
+	vayDns.slots = map[string]*vaySlot{}
 	vayDns.mu.Unlock()
-	for _, t := range all {
-		t.close()
+	for _, s := range all {
+		s.drop(false)
+	}
+}
+
+// vayResetUnused drops the tunnels no VPN runs through (tests).
+func vayResetUnused(but *Profile) {
+	var old []*vaySlot
+	vayDns.mu.Lock()
+	for k, s := range vayDns.slots {
+		if vayDns.kept[k] <= 0 && (but == nil || k != vayKey(but)) {
+			old = append(old, s)
+			delete(vayDns.slots, k)
+		}
+	}
+	vayDns.mu.Unlock()
+	for _, s := range old {
+		s.drop(true)
 	}
 }
 

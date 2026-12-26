@@ -4,15 +4,16 @@ import Foundation
 import Ajkcore
 
 /// Full-device VPN. The VPN engine (transports, mux, DNS, VDNS, V2RAY, userspace TCP/IP stack) is the Go core
-/// `Ajkcore.xcframework` (gocore/). This class only moves packets between the utun device and the engine, applies the
-/// tunnel settings and watches the network.
+/// `Ajkcore.xcframework` (gocore/). Its packet engine AjakTun reads and writes the utun device itself; this class applies the tunnel
+/// settings, changes the server while the VPN runs and watches the network.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var engine: AjkcoreEngine?
     private var writer: PacketWriter?
     private var running = false
-    private var hevStarted = false              // hev-socks5-tunnel owns the utun device
-    private let hevLock = NSLock()
-    static let hevMtu = 1420                     // safe on every iPhone / carrier; 8500 never reached some devices (ping ok, 0 speed)
+    private var tunLost = 0                     // how often iOS took the utun device away while the VPN runs
+    private var changeNo = 0                    // servers chosen while the VPN is on: only the newest one counts
+    private var routed = ""                     // the server addresses in the tunnel settings (always direct)
+    static let mtu = 1420                       // safe on every iPhone / carrier; 8500 never reached some devices (ping ok, 0 speed)
     private var monitor: NWPathMonitor?
     private var addrTimer: DispatchSourceTimer?
     private var lastLink = ""                   // "wifi|en0": the network we are on
@@ -42,7 +43,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         guard let proto = protocolConfiguration as? NETunnelProviderProtocol,
-              let json = proto.providerConfiguration?["config"] as? String else {
+              let saved = proto.providerConfiguration?["config"] as? String else {
             completionHandler(PacketTunnelProvider.err("Bad VPN configuration")); return
         }
         let w = PacketWriter(self)
@@ -51,12 +52,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             AjkcoreSetDataDir(dir.path)
         }
+        // Control Center, widget, Shortcuts: the server chosen last, also when it was changed while the VPN was on (gocore/switch.go)
+        let json = AjkcoreStartConfig(saved, options?["app"] != nil)
         var e: NSError?
         guard let eng = AjkcoreNewEngine(json, w, &e) else {
             completionHandler(PacketTunnelProvider.err(e?.localizedDescription ?? "Bad VPN configuration")); return
         }
         writer = w
         engine = eng
+        tunLost = 0
         let exact = options?["exact"] != nil
         // One tap = connected: the VPN comes up at once and the server is checked behind it (verify), like v2rayNG. DNS
         // tunnels and WARP need the server first: connect(), which waits. Both block: never on the provider's queue.
@@ -82,10 +86,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 eng.start()
                 self.running = true
-                completionHandler(nil)                       // packets wait in the device until hev reads them
+                completionHandler(nil)                       // packets wait in the device until AjakTun reads them
                 DispatchQueue.global(qos: .userInitiated).async {
-                    // WARP: raw packets go to WireGuard through packetFlow (no hev); else hev reads the device, or the Go stack
-                    if eng.warpOn() || !self.startHev(eng) { self.readLoop() }
+                    self.takeDevice(eng)
                     self.watchNetwork()
                     self.recheckLater()
                     if checkLater {
@@ -129,7 +132,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // The VPN server itself never goes through the tunnel. With Include All Networks the Personal Hotspot guests' traffic
         // is carried by this tunnel too; a guest running its own AJKVPN (PC, another iPhone) to the same server then had to
         // reach the server through the server itself and never connected. The Go core also sends these addresses direct.
-        for ip in eng.directIPs().split(separator: ",").map(String.init) where !ip.isEmpty {
+        routed = eng.directIPs()
+        for ip in routed.split(separator: ",").map(String.init) where !ip.isEmpty {
             ex4.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
         }
         if !ex4.isEmpty { v4.excludedRoutes = ex4 }
@@ -148,97 +152,56 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let d = NEDNSSettings(servers: dns.isEmpty ? ["8.8.8.8", "1.1.1.1"] : dns)
         d.matchDomains = [""]
         s.dnsSettings = d
-        // WARP: 1280 (WireGuard inside the tunnel); else 1420, the same for hev and the Go stack
+        // WARP: 1280 (WireGuard inside the tunnel); else 1420
         let wm = eng.tunMtu()
-        s.mtu = NSNumber(value: wm > 0 ? wm : PacketTunnelProvider.hevMtu)
+        s.mtu = NSNumber(value: wm > 0 ? wm : PacketTunnelProvider.mtu)
         return s
     }
 
 
-    // ------------------------------------------------------------------ hev-socks5-tunnel
-    /// hev-socks5-tunnel (C + lwIP) reads and writes the utun device itself - no packetFlow copies through Swift - and
-    /// hands every app connection to the Go core's local SOCKS5 server (tunnel, Apple / chat direct, DNS, XUDP, games).
-    /// false: hev could not start, the Go stack reads packetFlow as before.
-    private func startHev(_ eng: AjkcoreEngine) -> Bool {
-        let fd = Int32(AjkcoreTunFd())
-        if fd < 0 { return false }
-        let parts = eng.startSocks().split(separator: " ").map(String.init)
-        if parts.count != 3 { return false }
-        // Include All Networks can cut an extension off from its own local sockets: then hev has nothing to talk to
-        if !eng.socksReachable() { eng.stopSocks(); return false }
-        // 48 KB per connection (hev sizes each session's stack to fit it), 200 sessions: with 300 x 64 KB next to the Go core
-        // a busy phone could pass iOS's ~50 MB and the VPN was killed. At the cap the least recently used one is closed.
-        // TCP idle time 1 h: hev's default closes a quiet connection after 5 min, and Apple push / chat connections
-        // are quiet for longer than that - notifications stopped until the phone connected again.
-        // UDP that got no answer yet: 60 s (hev's default is 10 s, a slow game login or matchmaking lost its port).
-        let cfg = """
-        tunnel:
-          mtu: \(PacketTunnelProvider.hevMtu)
-        socks5:
-          port: \(parts[0])
-          address: 127.0.0.1
-          udp: 'udp'
-          username: '\(parts[1])'
-          password: '\(parts[2])'
-          pipeline: true
-        misc:
-          tcp-buffer-size: 49152
-          udp-recv-buffer-size: 524288
-          max-session-count: 200
-          connect-timeout: 10000
-          tcp-read-write-timeout: 3600000
-          udp-read-write-timeout: 180000
-          udp-new-timeout: 60000
-          log-level: warn
+    // ------------------------------------------------------------------ AjakTun
+    /// AjakTun (Go core) reads and writes the utun device itself: no SOCKS5, no local ports, no copies through Swift. Where that is not
+    /// possible, and with WARP on (raw packets go to WireGuard), packetFlow moves the packets; the engine behind it is the same.
+    private func takeDevice(_ eng: AjkcoreEngine) {
+        if eng.warpOn() || !eng.startTun(AjkcoreTunFd(), watch: writer) { readLoop() }
+    }
 
-        """
-        let ended = DispatchSemaphore(value: 0)
-        let t = Thread { [weak self] in
-            let rc: Int32 = cfg.withCString { p in
-                let n = UInt32(strlen(p))
-                return p.withMemoryRebound(to: UInt8.self, capacity: Int(n)) { hev_main_from_str($0, n, fd) }
+    /// iOS took the device away while the VPN runs (a new one after other settings): look for it again.
+    fileprivate func deviceLost() {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self, self.running, let eng = self.engine else { return }
+            self.tunLost += 1
+            if self.tunLost > 5 { self.readLoop() } else { self.takeDevice(eng) }
+        }
+    }
+
+    // ------------------------------------------------------------------ another server
+    /// The app chose another server while the VPN is on. The VPN stays up: the new server is tested next to the old one, then takes over
+    /// (gocore/switch.go). It does not work: the VPN ends and the app shows why, like for a normal start.
+    /// Answer: {"server": id in use} | {"error": why} | {"no": 1} = not possible like this, the app stops and starts the VPN.
+    private func change(_ json: String, _ answer: @escaping ([String: Any]) -> Void) {
+        guard running, let eng = engine, eng.canSwitch(json) else { answer(["no": 1]); return }
+        changeNo += 1
+        let no = changeNo
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do { try eng.switchServer(json) } catch {
+                answer(["error": error.localizedDescription])
+                guard let self = self, self.running, self.engine === eng else { return }
+                let e = PacketTunnelProvider.err(error.localizedDescription)
+                // the answer first: teardown ends this process soon
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.2) {
+                    guard self.running, self.engine === eng, self.changeNo == no else { return }
+                    self.teardown()
+                    self.cancelTunnelWithError(e)
+                    VpnWidgets.reload()
+                }
+                return
             }
-            ended.signal()
-            self?.hevEnded(rc)
-        }
-        t.name = "hev-socks5-tunnel"
-        t.qualityOfService = .userInteractive
-        t.stackSize = 1 << 20
-        t.start()
-        // a bad config / fd ends at once: then the Go stack takes the device
-        if ended.wait(timeout: .now() + 0.3) == .success {
-            eng.stopSocks()
-            return false
-        }
-        hevLock.lock(); hevStarted = true; hevLock.unlock()
-        if !running || engine !== eng { stopHev(); return true }    // stopped in this moment
-        // iOS may apply Include All Networks only once the VPN shows "connected": look again
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkHev(eng) }
-        return true
-    }
-
-    /// hev cannot reach the Go core any more: the Go stack takes the device, the VPN stays up.
-    private func checkHev(_ eng: AjkcoreEngine) {
-        guard running, engine === eng, !eng.socksReachable(), running, engine === eng else { return }
-        stopHev()
-        eng.stopSocks()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.5) { [weak self] in   // hev lets go of utun
+            answer(["server": eng.serverInUse()])
             guard let self = self, self.running, self.engine === eng else { return }
-            self.readLoop()
+            if eng.directIPs() != self.routed { self.setTunnelNetworkSettings(self.settings(eng)) { _ in } }   // same utun, connections go on
+            self.recheckLater()
         }
-    }
-
-    /// hev returned while the VPN still runs: no packets would move any more - end the session so iOS shows it.
-    private func hevEnded(_ rc: Int32) {
-        hevLock.lock(); let was = hevStarted; hevStarted = false; hevLock.unlock()
-        if was && running {
-            cancelTunnelWithError(PacketTunnelProvider.err("Packet engine stopped (\(rc))"))
-        }
-    }
-
-    private func stopHev() {
-        hevLock.lock(); let was = hevStarted; hevStarted = false; hevLock.unlock()
-        if was { hev_quit() }
     }
 
     // ------------------------------------------------------------------ packets
@@ -381,7 +344,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard running, let eng = engine else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in      // blocking, up to a few seconds
             guard eng.recheckDirect(), let self = self, self.running, self.engine === eng else { return }
-            self.setTunnelNetworkSettings(self.settings(eng)) { _ in }  // same utun: hev and app connections go on
+            self.setTunnelNetworkSettings(self.settings(eng)) { _ in }  // same utun: app connections go on
         }
     }
 
@@ -400,7 +363,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             addrTimer?.cancel(); addrTimer = nil
             lastLink = ""; lastIPs = []; offlineSince = 0; noAddrSince = 0
         }
-        stopHev()
         engine?.stop()
         engine = nil
         writer = nil
@@ -429,23 +391,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             return
         }
+        if let o = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], let json = o["switch"] as? String {
+            change(json) { r in completionHandler?(try? JSONSerialization.data(withJSONObject: r)) }
+            return
+        }
         let s = engine?.stats() ?? "{\"up\":0,\"down\":0,\"flows\":0}"
         completionHandler?(s.data(using: .utf8))
     }
 }
 
-/// Receives the engine's packets for the device (gomobile interface `ajkcore.PacketFlow`).
-final class PacketWriter: NSObject, AjkcorePacketFlowProtocol {
+/// Receives the engine's packets for the device when AjakTun does not write them itself (gomobile interface `ajkcore.PacketFlow`), and hears when
+/// the device is gone (`ajkcore.TunWatcher`).
+final class PacketWriter: NSObject, AjkcorePacketFlowProtocol, AjkcoreTunWatcherProtocol {
     private weak var provider: PacketTunnelProvider?
     init(_ p: PacketTunnelProvider) { provider = p }
     func writePackets(_ batch: Data?) {
         guard let b = batch, !b.isEmpty else { return }
         provider?.write(b)
     }
+    func tunGone() { provider?.deviceLost() }
 }
-
-// hev-socks5-tunnel C API (HevSocks5Tunnel.xcframework, linked statically into this extension)
-@_silgen_name("hev_socks5_tunnel_main_from_str")
-private func hev_main_from_str(_ config: UnsafePointer<UInt8>, _ len: UInt32, _ fd: Int32) -> Int32
-@_silgen_name("hev_socks5_tunnel_quit")
-private func hev_quit()

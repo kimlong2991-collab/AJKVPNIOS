@@ -11,15 +11,16 @@ import (
 // internet, again and again, until there is one. Before, a change cut the connections once and hoped: when the new network was
 // not ready in that moment, only disconnecting and connecting the VPN helped.
 type netGuard struct {
-	alive  func() bool // the session still runs
-	up     func() int64
-	down   func() int64
-	failed func() bool                   // connections or lookups keep failing right now
-	online func() bool                   // the phone has a network
-	check  func(wait time.Duration) bool // a real answer from the internet through the server
-	reset  func()                        // cut everything opened before, open anew
-	busy   func() bool                   // Verify looks at the server right now: only network changes count
-	dead   func()                        // no answer after several tries although the phone is online (Smart connect: another server)
+	alive     func() bool // the session still runs
+	up        func() int64
+	down      func() int64
+	failed    func() bool                   // connections or lookups keep failing right now
+	online    func() bool                   // the phone has a network
+	check     func(wait time.Duration) bool // a real answer from the internet through the server
+	reset     func()                        // cut everything opened before, open anew
+	busy      func() bool                   // Verify looks at the server right now: only network changes count
+	switching func() bool                   // a new server is being tested: nothing is cut, the old one is on its way out
+	dead      func()                        // no answer after several tries although the phone is online (Smart connect: another server)
 
 	mu         sync.Mutex
 	changed    bool
@@ -151,6 +152,11 @@ func (g *netGuard) recover() {
 				continue
 			}
 		}
+		if g.switching != nil && g.switching() {
+			g.pause(300 * time.Millisecond)
+			tries = 0
+			continue
+		}
 		// The first tries are short: one that began before the network was ready can only hang.
 		t0 := time.Now()
 		ok := g.check(min(checkWait, 3*time.Second+time.Duration(tries)*time.Second))
@@ -170,7 +176,7 @@ func (g *netGuard) recover() {
 		if g.down() > down && !g.isChanged() {
 			return
 		}
-		if (tries%2 == 0 || hung) && !g.isChanged() { // hung: whatever is open is of no use
+		if (tries%2 == 0 || hung) && !g.isChanged() && (g.switching == nil || !g.switching()) { // hung: whatever is open is of no use
 			reset()
 		}
 	}

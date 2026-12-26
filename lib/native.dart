@@ -13,6 +13,10 @@ class Native {
   static Future<void> connect(String configJson, String name, {bool exact = false}) async =>
       _m.invokeMethod('connect', {'config': configJson, 'name': name, 'exact': exact});
 
+  /// Another server while the VPN is on, without taking it down. The answer is the id of the server in use then, '' = not possible like this:
+  /// disconnect and connect instead. Throws PlatformException(message) when the new server does not work (the VPN ends then).
+  static Future<String> switchServer(String configJson) async => (await _m.invokeMethod<String>('switch', {'config': configJson})) ?? '';
+
   /// The chosen server goes into the saved VPN configuration: the Control Center button, the widget and Shortcuts use it.
   static Future<void> prepare(String configJson, String name) async {
     if (kIsWeb) return;

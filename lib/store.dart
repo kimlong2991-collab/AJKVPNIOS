@@ -71,7 +71,7 @@ enum VpnStatus { idle, connecting, connected, error }
 class AppStore extends ChangeNotifier {
   static const ccDefault = 0, ccBbr = 1, ccCubic = 2, ccBbr2 = 3, ccBbr3 = 4;
   /// Latency shown = measured x 50 % (same scaling as the Android app: 100 ms measured -> 50 ms shown).
-  static const appVersion = '1.4.27';   // keep in step with pubspec.yaml version
+  static const appVersion = '1.4.28';   // keep in step with pubspec.yaml version
 
   late SharedPreferences _p;
   final List<ServerEntry> servers = [];
@@ -493,6 +493,9 @@ class AppStore extends ChangeNotifier {
   /// Smart connect is looking for a server right now.
   bool get picking => status == VpnStatus.connecting && smartConnect && !_exact;
   bool _exact = false, _switching = false;
+  /// Another server was chosen while the VPN is on: it stays up, on the old server, until this one has taken over.
+  String? _movingTo;
+  int _choice = 0;                                         // only the newest tap counts
 
   /// The Control Center button, the widget and Shortcuts connect without the app: what they connect to is kept equal to the
   /// server and settings chosen here (only while the VPN is off). No usable server: nothing to connect to.
@@ -510,7 +513,7 @@ class AppStore extends ChangeNotifier {
 
   /// [exact]: the user tapped this very server, Smart connect does not choose another one (unless it is dead).
   Future<void> connect({bool exact = false}) async {
-    _exact = exact; _switching = false;
+    _exact = exact; _switching = false; _movingTo = null; _choice++;
     final e = exact ? selected : _start;
     if (e == null) return;
     if (kIsWeb) {
@@ -538,20 +541,53 @@ class AppStore extends ChangeNotifier {
 
   Future<void> disconnect() async {
     _connTimer?.cancel();
+    _movingTo = null; _choice++;
     status = VpnStatus.idle; error = null; connectedAt = null; notifyListeners();
     await Native.disconnect();
     _syncSoon();                                           // settings changed while it was on
   }
 
-  /// While connected, picking another server reconnects with it.
+  /// While connected, picking another server moves the running VPN to it (tapping the same one again connects anew).
   Future<void> select(String id) async {
+    final again = id == connectedId && _movingTo == null;
     selectedId = id; changed();
-    if (status == VpnStatus.connected || status == VpnStatus.connecting) {
-      _switching = true;                                   // events of the old server do not count any more
-      await Native.disconnect();                           // returns when the old session is really down
-      await Future.delayed(const Duration(milliseconds: 100));
-      await connect(exact: true);
+    if (status != VpnStatus.connected && status != VpnStatus.connecting) return;
+    final e = selected;
+    final n = ++_choice;
+    if (e != null && !again && !kIsWeb && _usable(e)) {
+      _exact = true; _movingTo = id; connectedId = id;
+      status = VpnStatus.connecting; error = null; connectedAt = null; notifyListeners();
+      _connTimer?.cancel();
+      _connTimer = Timer(Duration(seconds: smartConnect ? 75 : 45), () {
+        if (status == VpnStatus.connecting) { _movingTo = null; status = VpnStatus.error; error ??= 'Connection failed'; Native.disconnect(); notifyListeners(); }
+      });
+      String used = '';
+      try { used = await Native.switchServer(_config(e)); }
+      on PlatformException catch (ex) {
+        if (n != _choice) return;
+        _connTimer?.cancel();                              // _movingTo stays: "connected" of the old server does not count until the VPN is off
+        status = VpnStatus.error; error = ErrText.clean(ex.message ?? 'VPN error'); notifyListeners();
+        return;
+      }
+      catch (_) {}
+      if (n != _choice || _movingTo == null) return;       // another tap, disconnected, or an event was faster
+      if (used != '') { _moved(used); notifyListeners(); return; }
+      _movingTo = null;
     }
+    _switching = true;                                     // events of the old server do not count any more
+    await Native.disconnect();                             // returns when the old session is really down
+    await Future.delayed(const Duration(milliseconds: 100));
+    if (n != _choice) return;
+    await connect(exact: true);
+  }
+
+  /// The new server carries the traffic now.
+  void _moved(String id) {
+    _connTimer?.cancel();
+    _movingTo = null; status = VpnStatus.connected; error = null; connectedAt = DateTime.now();
+    if (find(id) == null) return;
+    connectedId = id;
+    if (selectedId != id) { selectedId = id; save(); }     // Smart connect: that one did not work, this one does
   }
 
   void _onEvent(Map ev) {
@@ -559,6 +595,10 @@ class AppStore extends ChangeNotifier {
     final prev = status;
     switch (s) {
       case 'connected':
+        if (_movingTo != null) {
+          if (ev['server'] != _movingTo) return;           // still the old server
+          _moved(_movingTo!);
+        }
         _connTimer?.cancel();
         status = VpnStatus.connected;
         if (prev != VpnStatus.connected && prev != VpnStatus.connecting) connectedId = selectedId;   // from the Control Center
@@ -576,8 +616,12 @@ class AppStore extends ChangeNotifier {
       default:
         connectedAt = null; upBytes = 0; downBytes = 0;
         final er = ev['error'] as String?;
+        if (_movingTo != null) {                           // the VPN ended in the middle of a change
+          _movingTo = null; _choice++; _connTimer?.cancel();
+          if (er == null && prev == VpnStatus.connecting) status = VpnStatus.idle;
+        }
         if (er != null && (prev == VpnStatus.connecting || prev == VpnStatus.connected)) { status = VpnStatus.error; error = ErrText.clean(er); _connTimer?.cancel(); }
-        else if (prev == VpnStatus.connecting) { /* the extension has not reported yet: stay "connecting" (timeout below) */ }
+        else if (status == VpnStatus.connecting) { /* the extension has not reported yet: stay "connecting" (timeout below) */ }
         else if (prev == VpnStatus.connected) { status = VpnStatus.idle; }
         if (prev == VpnStatus.connected) _syncSoon();
     }

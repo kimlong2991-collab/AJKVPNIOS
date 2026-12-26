@@ -182,7 +182,7 @@ func smartRace(list []smartServer, parallel int, stopped func() bool, measure fu
 
 func (e *Engine) profile() Profile { e.mu.Lock(); defer e.mu.Unlock(); return e.cfg.Profile }
 
-func (e *Engine) smartOn() bool { return len(e.smart) > 0 }
+func (e *Engine) smartOn() bool { e.mu.Lock(); defer e.mu.Unlock(); return len(e.smart) > 0 }
 
 // markBad leaves the current server out for a while.
 func (e *Engine) markBad() {
@@ -207,15 +207,16 @@ func (e *Engine) findBest() *smartServer {
 		clock = clock || s.Profile.needsClock()
 		list = append(list, s)
 	}
-	running := e.running && e.cfg.Profile.isVayDns()
 	e.mu.Unlock()
 	setDevice(e.cfg.DeviceID, e.cfg.DeviceName)
 	if clock {
 		clockSync(false, 1500*time.Millisecond)
 	}
 	s := smartBest(list, e.stopped.Load, smartMeasure)
-	if !running && (s == nil || !s.Profile.isVayDns()) {
-		vayReset() // tunnels the tests opened
+	if s != nil {
+		vayResetUnused(&s.Profile) // tunnels the other tests opened
+	} else {
+		vayResetUnused(nil)
 	}
 	return s
 }
@@ -236,29 +237,15 @@ func (e *Engine) Pick() error {
 }
 
 // switchTo moves the running VPN to another server: same interface, same packet engine, new tunnels. Apps reconnect at once.
-func (e *Engine) switchTo(s *smartServer) bool {
+func (e *Engine) switchTo(s *smartServer, turn int64) bool {
 	c, err := e.newSession(s.Profile)
 	if err != nil {
 		return false
 	}
-	pinned := serverAddrs(&s.Profile, e.cfg.DNS)
-	e.mu.Lock()
-	st, old := e.stack, e.client
-	if !e.running || st == nil {
-		e.mu.Unlock()
+	if !e.takeOver(c, s.Profile, s.ID, serverAddrs(&s.Profile, e.cfg.DNS), turn) {
 		c.shutdown()
 		return false
 	}
-	e.client, e.cfg.Profile, e.serverID, e.pinned = c, s.Profile, s.ID, pinned
-	e.mu.Unlock()
-	e.up.cur.Store(c)
-	st.direct.pin(pinned)
-	if old != nil {
-		old.shutdown()
-	}
-	c.enablePool(true)
-	st.networkChanged(true)
-	socksReset(st)
 	return true
 }
 
@@ -268,6 +255,7 @@ func (e *Engine) replaceDead() {
 	if e.stopped.Load() || time.Now().Before(e.quiet) {
 		return
 	}
+	turn := e.turn.Load()
 	s := e.findBest()
 	if s == nil {
 		e.quiet = time.Now().Add(time.Minute) // do not test them all again at once
@@ -278,7 +266,7 @@ func (e *Engine) replaceDead() {
 	e.mu.Unlock()
 	if !same {
 		e.markBad()
-		e.switchTo(s)
+		e.switchTo(s, turn)
 	}
 }
 

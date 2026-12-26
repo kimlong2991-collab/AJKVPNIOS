@@ -14,6 +14,7 @@ import (
 // pool and the mux sessions.
 type ajkClient struct {
 	p         Profile
+	vayKept   atomic.Bool // VDNS: this client is the VPN's own (vayKeep)
 	mu        sync.Mutex
 	// WebSocket was refused (a CDN stripped it) AND the server answered XHTTP on the same path: later connections use XHTTP directly.
 	// Before, one refusal was enough: a CDN's short 502 sent the whole session to XHTTP, which a WebSocket inbound does not
@@ -176,6 +177,8 @@ func (c *ajkClient) resetPool() {
 	}
 	if c.p.isVayDns() {
 		vayReset() // the tunnel's sockets belong to the old network
+	} else if c.p.isDnsLike() {
+		renewDNSPorts()
 	}
 	c.closePool()
 	if c.p.h2 != nil {
@@ -231,8 +234,8 @@ func (c *ajkClient) shutdown() {
 	if g != nil {
 		g.close()
 	}
-	if c.p.isVayDns() {
-		vayReset()
+	if c.vayKept.Swap(false) {
+		vayRelease(&c.p) // only the tunnel of this server; a ping test's tunnel ends by itself
 	}
 	c.stopKeeper()
 	c.closePool()

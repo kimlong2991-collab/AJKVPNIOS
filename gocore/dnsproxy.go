@@ -114,6 +114,14 @@ func (o *dnsProxy) setCache(on bool) {
 	o.mu.Unlock()
 }
 
+// clear: answers looked up through another server may be the wrong ones here (each country gets its own addresses).
+func (o *dnsProxy) clear() {
+	o.mu.Lock()
+	o.cache = map[string]dnsCacheEntry{}
+	o.cacheOrder = nil
+	o.mu.Unlock()
+}
+
 // openLimit: how long opening a DNS tunnel may take before another one is tried.
 func (o *dnsProxy) openLimit() int64 {
 	if u, ok := o.st.up.(*switchUp); ok {
