@@ -23,4 +23,12 @@ void main() {
     expect(p.dnsType, 'null'); expect(p.typeTag, 'dns2null'); expect(p.host, '7pgsd5u4');
     expect(Profile.parse(p.toLink()).dnsType, 'null');
   });
+  test('udp link round trip, any dash in the port range', () {
+    final p = Profile.parse('ajk://S@1.2.3.4:10000?type=udp&security=none&ports=10000%E2%80%9365535&obfs=a%20b&name-cert-verify=vpn.example.com#U');
+    expect(p.ports, '10000-65535'); expect(p.port, 10000); expect(p.obfs, 'a b'); expect(p.verify, 'vpn.example.com'); expect(p.typeTag, 'udp');
+    expect(Profile.parse(p.toLink()).toLink(), p.toLink());
+    expect(p.toNative()['ports'], '10000-65535'); expect(p.copy().obfs, 'a b');
+    expect(Profile.normPorts('443'), '443'); expect(Profile.normPorts('5-1'), null); expect(Profile.normPorts('1-70000'), null);
+    expect(() => Profile.parse('ajk://S@1.2.3.4:1?type=udp&security=tls'), throwsFormatException);
+  });
 }

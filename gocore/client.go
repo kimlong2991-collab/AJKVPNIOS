@@ -14,6 +14,7 @@ import (
 // pool and the mux sessions.
 type ajkClient struct {
 	p         Profile
+	link      *udpTypeLink    // UDP servers: one session carries everything (udplink.go)
 	vayKept   atomic.Bool // VDNS: this client is the VPN's own (vayKeep)
 	mu        sync.Mutex
 	// WebSocket was refused (a CDN stripped it) AND the server answered XHTTP on the same path: later connections use XHTTP directly.
@@ -67,7 +68,11 @@ func newClient(p Profile) *ajkClient {
 		p.h2 = nil
 		p.h2 = &h2Pool{p: p}
 	}
-	return &ajkClient{p: p}
+	c := &ajkClient{p: p}
+	if p.isUdp() {
+		c.link = newUDPLink(p)
+	}
+	return c
 }
 
 func (c *ajkClient) setCongestion(id int) {
@@ -80,7 +85,7 @@ func (c *ajkClient) setCongestion(id int) {
 
 func (c *ajkClient) muxable() bool {
 	p := &c.p
-	return !(p.isVayDns() || p.isSocks5() || p.Type == "v2ray")
+	return !(p.isVayDns() || p.isSocks5() || p.isUdp() || p.Type == "v2ray")
 }
 
 func (c *ajkClient) muxPool() *muxPool  { c.mu.Lock(); defer c.mu.Unlock(); return c.mux }
@@ -198,6 +203,10 @@ func (c *ajkClient) resetPool() {
 	c.fails.Store(0)
 	on := c.poolOn
 	c.mu.Unlock()
+	if c.link != nil {
+		c.link.moved()
+		return
+	}
 	c.refill()
 	if on {
 		if c.p.h2 != nil {
@@ -222,7 +231,13 @@ func (c *ajkClient) checkNow() {
 	}
 }
 
+// survives: open connections go on by themselves after the phone changed its network; they must not be cut.
+func (c *ajkClient) survives() bool { return c.link != nil }
+
 func (c *ajkClient) shutdown() {
+	if c.link != nil {
+		c.link.close()
+	}
 	c.mu.Lock()
 	c.poolOn = false
 	m, g := c.mux, c.gameMux
@@ -372,7 +387,7 @@ func (c *ajkClient) poolableLocked() bool {
 	if p.isV2() {
 		return !h2Poolable(p)
 	}
-	if p.isVayDns() || p.isDnsLike() || p.isSocks5() || p.Type == "grpc" {
+	if p.isVayDns() || p.isDnsLike() || p.isSocks5() || p.isUdp() || p.Type == "grpc" {
 		return false
 	}
 	if p.Type == "httpupgrade" {
@@ -541,6 +556,9 @@ func (c *ajkClient) openTCP(host string, port int) (tcpTunnel, error) {
 }
 
 func (c *ajkClient) openTCPNow(host string, port int) (tcpTunnel, error) {
+	if c.link != nil {
+		return c.link.openTCP(host, port)
+	}
 	if c.p.Type == "v2ray" {
 		v, err := c.openV2(false, host, port, false)
 		if err != nil {
@@ -600,6 +618,9 @@ func (c *ajkClient) coneResult(ok bool) {
 }
 
 func (c *ajkClient) openUDP(host string, port int) (udpTunnel, error) {
+	if c.link != nil {
+		return c.link.openUDP(host, port)
+	}
 	if c.p.Type == "v2ray" {
 		v, err := c.openV2(true, host, port, false)
 		if err != nil {
@@ -664,7 +685,7 @@ func (c *ajkClient) transportInUse() string {
 	c.mu.Lock()
 	refused := c.wsRefused
 	c.mu.Unlock()
-	if p.isDnsLike() || p.isVayDns() || p.isSocks5() || p.Type == "v2ray" || p.Type == "grpc" || p.Type == "httpupgrade" {
+	if p.isDnsLike() || p.isVayDns() || p.isSocks5() || p.isUdp() || p.Type == "v2ray" || p.Type == "grpc" || p.Type == "httpupgrade" {
 		t = p.Type
 	} else if p.Type == "ws" && !refused {
 		t = "ws"
@@ -704,6 +725,8 @@ func (c *ajkClient) dnsProfileResolved() Profile {
 func (c *ajkClient) openStream() (stream, error) {
 	p := &c.p
 	switch {
+	case p.isUdp():
+		return nil, ajkErr("UDP has no AJK stream")
 	case p.isSocks5():
 		return nil, ajkErr("SOCKS5 has no AJK stream")
 	case p.Type == "v2ray":
@@ -765,7 +788,7 @@ func (c *ajkClient) probe(host string, port int, timeout time.Duration) (int, er
 	if err == nil {
 		return ms, nil
 	}
-	if err.Error() == "Server did not answer in time" {
+	if err.Error() == "Server did not answer in time" || c.link != nil && !isEOF(err) { // UDP says itself what is wrong
 		return 0, err
 	}
 	if isEOF(err) {
@@ -875,6 +898,12 @@ func (c *ajkClient) latency(timeout time.Duration) (int, error) {
 	full, err := c.probe("1.1.1.1", 443, timeout)
 	if err != nil {
 		return 0, err
+	}
+	if c.link != nil { // as measured by the packets themselves
+		if rtt := c.link.rttMs(); rtt > 0 {
+			full = min(full, rtt)
+		}
+		return max(1, full), nil
 	}
 	if !(c.p.isDnsLike() || c.p.isVayDns()) {
 		best := math.MaxInt

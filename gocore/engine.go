@@ -181,6 +181,9 @@ func (e *Engine) newSession(p Profile) (*ajkClient, error) {
 	c := newClient(p)
 	c.setCongestion(cfg.Congestion)
 	c.setMux(cfg.Mux, cfg.MuxSessions) // XTCP / XUDP: app connections share a few warm tunnels
+	if c.link != nil { // UDP: nothing came back for 3 s
+		c.link.onQuiet = func() { go e.udpQuiet(c) }
+	}
 	if p.isVayDns() {
 		c.vayKept.Store(true)
 		vayKeep(&c.p)
@@ -695,6 +698,17 @@ func (e *Engine) CheckNow() {
 	}
 }
 
+// udpQuiet: the UDP session of c ended because nothing came back: the repair starts at once.
+func (e *Engine) udpQuiet(c *ajkClient) {
+	e.mu.Lock()
+	g := e.guard
+	mine := e.running && e.client == c && g != nil
+	e.mu.Unlock()
+	if mine && !g.recovering.Load() { // during a recovery that is no news
+		g.change()
+	}
+}
+
 func (e *Engine) currentGuard() *netGuard {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -722,7 +736,7 @@ func (e *Engine) startGuard() {
 			w.reconnect() // a new UDP tunnel; the WireGuard session goes on
 			return
 		}
-		st.networkChanged(true) // mux tunnels, DNS; app connections are reset so apps reconnect at once
+		st.networkChanged(!c.survives()) // UDP servers: games, calls and downloads simply go on. Others: mux tunnels, DNS; app connections are reset so apps reconnect at once
 	}
 	if w != nil {
 		g.up, g.down = w.upBytes.Load, w.downBytes.Load

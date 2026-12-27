@@ -31,6 +31,11 @@ type Profile struct {
 	Bind     string `json:"bind"`
 	// VDNS server public key (64 hex).
 	PubKey string `json:"pubkey"`
+	// UDP: the server's port range ("10000-65535", Port = the first one), the inbound's password, and the name the server must confirm at
+	// login (name-cert-verify; empty = not checked).
+	Ports  string `json:"ports"`
+	Obfs   string `json:"obfs"`
+	Verify string `json:"verify"`
 
 	h2 *h2Pool // ready HTTP/2 connections of a running VPN (nil in latency tests)
 }
@@ -53,6 +58,27 @@ func (p *Profile) isDns2() bool    { return p.Type == "dns2" }
 func (p *Profile) isDnsLike() bool { return p.isDns() || p.isDns2() }
 func (p *Profile) isSocks5() bool  { return p.Type == "socks5" }
 func (p *Profile) isVayDns() bool  { return p.Type == "vaydns" || p.Type == "vdns" }
+func (p *Profile) isUdp() bool     { return p.Type == "udp" }
+
+// portRange is the first and last UDP port of the server.
+func (p *Profile) portRange() (int, int) {
+	s := strings.Map(func(r rune) rune {
+		if r == '~' || r == ':' || r >= 0x2010 && r <= 0x2014 || r == 0x2212 { // dashes that keyboards and copied text have
+			return '-'
+		}
+		return r
+	}, p.Ports)
+	a, b, two := strings.Cut(s, "-")
+	lo, err := strconv.Atoi(strings.TrimSpace(a))
+	hi := lo
+	if err == nil && two {
+		hi, err = strconv.Atoi(strings.TrimSpace(b))
+	}
+	if err != nil || lo < 1 || hi < lo || hi > 65535 {
+		return p.Port, p.Port
+	}
+	return lo, hi
+}
 func (p *Profile) isV2() bool      { return p.Type == "v2ray" }
 
 // needsClock: AJK hello and VMess carry the time; the server refuses a clock more than 120 s off (looks like a timeout).

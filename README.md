@@ -3,13 +3,24 @@
 Port of the Android client (`AJKVPN.zip`) to Flutter + a Network Extension whose VPN engine is written in **Go** (`gocore/`).
 UI, 21 themes (Day, Night, AnajakVPN and 5 holiday themes), folders, subscriptions, settings, link format and the wire protocol match the Android app.
 
-**Transports:** WebSocket · XHTTP · gRPC · AJKDNS (TXT / DNSKEY, custom resolver) · AJKDNS2 (TXT / DNSKEY) · SOCKS5, security none / TLS,
+**Transports:** WebSocket · XHTTP · gRPC · UDP (rpanel) · AJKDNS (TXT / DNSKEY, custom resolver) · AJKDNS2 (TXT / DNSKEY) · SOCKS5, security none / TLS,
 WS + HTTP proxy + payload. Locked links `ajk://L1.` and `ajk://L2.` (device key in the Keychain), congestion BBR/CUBIC request, DNS cache,
 hourly subscription auto-update.
 
 ## Status: written, NOT compiled
 This was produced on Linux without Xcode / Swift / Flutter, so nothing here has been built or run. Expect a few compile errors
 (Swift concurrency / Network.framework details) on first build; they should be small. Test on a real device (Packet Tunnel does not run in the simulator).
+
+## 1.4.30 - UDP server type (like Android 1.7.4; rpanel 0.7.12 or newer)
+- **UDP** (Add server > Transport > UDP, or an `ajk://...?type=udp` link from rpanel): one encrypted UDP session carries everything. Lost packets
+  hold up only their own connection; games and calls really travel as UDP and never wait behind a download. No settings.
+- `gocore/udpsession.go` (reliability, BBR-like speed control, datagrams), `udpways.go` (another server port with every packet; learns what the
+  network allows), `udplook.go` (looks like QUIC / RTP / DTLS / TURN only where unknown UDP is stopped), `udplink.go` (login, sockets).
+  Port of Android's AjkUdp / UdpSession; the server side is rpanel's `src/ajk/udp*.rs`. Change all together.
+- Any port range 1-65535. No answer for 3 s = log in anew. After Wi-Fi <-> mobile data open connections go on.
+- Receive windows start at 512 KB and grow to 3 MB, 8 MB for all together (the extension has ~50 MB; Android uses more).
+- Tested on Linux against the panel's real UDP code, also with `-race`, and on emulated mobile networks (`gocore/udp_e2e_test.go`, needs a
+  server). Not yet on an iPhone.
 
 ## 1.4.29 - Day and Night themes (like Android 1.5.7 and the website)
 - **Day**: sun, drifting clouds, hot-air balloons, birds, butterflies and petals over a flower field with sugar palms and a house on

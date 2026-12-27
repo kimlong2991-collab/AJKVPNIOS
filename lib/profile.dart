@@ -4,10 +4,10 @@ import 'native.dart';
 import 'v2link.dart';
 
 /// One AJK server entry (port of Profile.java).
-/// ajk://SECRET@ADDRESS:PORT?type=ws|xhttp|dns|dns2|socks5&security=none|tls&path=/ajk&host=HOST&sni=SNI&insecure=1
+/// ajk://SECRET@ADDRESS:PORT?type=ws|xhttp|dns|dns2|socks5|udp&security=none|tls&path=/ajk&host=HOST&sni=SNI&insecure=1
 ///   &proxy=HOST:PORT&payload=TEMPLATE&hostcdn=HOST&dns_type=txt|dnskey&resolver=IP:53#NAME
 class Profile {
-  static const wsT = 'ws', xhttpT = 'xhttp', dnsT = 'dns', dns2T = 'dns2', socks5T = 'socks5', grpcT = 'grpc', upgradeT = 'httpupgrade', vayT = 'vaydns', v2T = 'v2ray';
+  static const wsT = 'ws', xhttpT = 'xhttp', dnsT = 'dns', dns2T = 'dns2', socks5T = 'socks5', grpcT = 'grpc', upgradeT = 'httpupgrade', vayT = 'vaydns', v2T = 'v2ray', udpT = 'udp';
   String proto = 'vless', net = 'tcp', pubkey = '';
   static const secNone = 'none', secTls = 'tls';
   static const legacyLockSeed = 'AJK-LOCKED-LINK-KEY-v1', legacyLockAad = 'AJK-L1';
@@ -19,6 +19,9 @@ class Profile {
   int port = 80;
   bool insecure = false;
   String hostcdn = '', proxy = '', payload = '', resolver = '', dnsType = 'txt', name = 'AJK', bind = '';
+  /// udp: the server's port range ('10000-65535', port = the first one), the inbound's password, and the name the server must confirm at
+  /// login (name-cert-verify, empty = not checked).
+  String ports = '', obfs = '', verify = '';
   bool lock = false, notice = false;
   int exp = 0;
 
@@ -26,7 +29,7 @@ class Profile {
 
   Profile copy() {
     final c = Profile();
-    c.proto = proto; c.net = net; c.pubkey = pubkey;
+    c.proto = proto; c.net = net; c.pubkey = pubkey; c.ports = ports; c.obfs = obfs; c.verify = verify;
     c.secret = secret; c.address = address; c.port = port; c.type = type; c.security = security; c.path = path;
     c.host = host; c.sni = sni; c.insecure = insecure; c.hostcdn = hostcdn; c.proxy = proxy; c.payload = payload;
     c.resolver = resolver; c.dnsType = dnsType; c.name = name; c.lock = lock; c.exp = exp; c.notice = notice; c.bind = bind;
@@ -56,6 +59,7 @@ class Profile {
   bool get isDns2 => type == dns2T;
   bool get isDnsLike => isDns || isDns2;
   bool get isSocks5 => type == socks5T;
+  bool get isUdp => type == udpT;
   bool get hasProxy => proxy.trim().isNotEmpty;
   bool get proxyAllowed => type == wsT && security == secNone;
   bool get isExpired => exp > 0 && DateTime.now().millisecondsSinceEpoch ~/ 1000 >= exp;
@@ -70,6 +74,7 @@ class Profile {
         v2T => 'V2RAY',
         vayT => 'vdns',
         socks5T => 'socks5',
+        udpT => 'udp',
         dnsT => dnsType == 'dnskey' ? 'dnskey' : dnsType == 'null' ? 'dnsnull' : 'dns',
         dns2T => dnsType == 'dnskey' ? 'dns2key' : dnsType == 'null' ? 'dns2null' : 'dns2',
         _ => 'ws',
@@ -157,6 +162,16 @@ class Profile {
   }
   bool get isAutoProxy => hasProxy && proxy.trim() == autoProxy(address) && payload.trim() == autoPayload(address);
 
+  /// A port range as people write it (10000–65535 from phone keyboards and copied text, 10000:65535, spaces) as '10000-65535'; one port
+  /// as '443'. Null = not valid.
+  static String? normPorts(String v) {
+    final m = RegExp(r'^(\d{1,5})(?:\s*[-:~\u2010-\u2014\u2212]\s*(\d{1,5}))?$').firstMatch(v.trim());
+    if (m == null) return null;
+    final lo = int.parse(m.group(1)!), hi = m.group(2) == null ? lo : int.parse(m.group(2)!);
+    if (lo < 1 || hi > 65535 || hi < lo) return null;
+    return lo == hi ? '$lo' : '$lo-$hi';
+  }
+
   /// Throws FormatException with a readable message when something is wrong.
   void validate() {
     FormatException e(String m) => FormatException(m);
@@ -172,8 +187,18 @@ class Profile {
       }
     } else if (type != vayT) { resolver = ''; }
     if (address.trim().isEmpty) throw e('Address is empty');
+    if (isUdp) {
+      if (security != secNone) throw e('UDP transport requires security None (it is always encrypted)');
+      obfs = obfs.trim(); verify = verify.trim(); sni = ''; host = '';
+      if (verify.isNotEmpty && !(verify.length <= 253 && isDomain(verify))) throw e('Name to verify must be a host name like example.com');
+      if (ports.trim().isEmpty) { ports = ''; } else {
+        final r = normPorts(ports);
+        if (r == null) throw e('Ports must be a range like 20000-20199');
+        ports = r; port = int.parse(r.split('-').first);
+      }
+    } else { ports = ''; obfs = ''; verify = ''; }
     if (port < 1 || port > 65535) throw e('Port must be 1-65535');
-    if (![wsT, xhttpT, dnsT, dns2T, socks5T, grpcT, upgradeT, vayT, v2T].contains(type)) throw e('Unknown transport type');
+    if (![wsT, xhttpT, dnsT, dns2T, socks5T, grpcT, upgradeT, vayT, v2T, udpT].contains(type)) throw e('Unknown transport type');
     if (isSocks5) {
       if (security != secNone) throw e('SOCKS5 transport requires security None');
       if (utf8.encode(socksUser).length > 255 || utf8.encode(socksPass).length > 255) throw e('SOCKS5 username / password is too long (max 255 bytes each)');
@@ -206,6 +231,7 @@ class Profile {
         'proto': proto, 'net': net, 'secret': secret, 'address': address, 'port': port, 'type': type, 'security': security, 'path': path, 'host': host,
         'sni': sni, 'insecure': insecure, 'hostcdn': hostcdn, 'proxy': proxy, 'payload': payload, 'resolver': resolver,
         'dnsType': dnsType, 'name': name, 'lock': lock, 'exp': exp, 'notice': notice, 'bind': bind, 'pubkey': pubkey,
+        'ports': ports, 'obfs': obfs, 'verify': verify,
       };
 
   // ------------------------------------------------------------------ link
@@ -214,7 +240,11 @@ class Profile {
     final sb = StringBuffer('ajk://')..write(_enc(secret, '', false))..write('@');
     sb.write(address.contains(':') ? '[$address]' : address);
     sb..write(':$port')..write('?type=$type')..write('&security=$security');
-    if (!isSocks5) sb.write('&path=${_enc(path, '', true)}');
+    if (isUdp) {
+      if (ports.isNotEmpty) sb.write('&ports=$ports');
+      if (obfs.isNotEmpty) sb.write('&obfs=${_enc(obfs, '', true)}');
+      if (verify.isNotEmpty) sb.write('&name-cert-verify=${_enc(verify, '', true)}');
+    } else if (!isSocks5) { sb.write('&path=${_enc(path, '', true)}'); }
     if (isDnsLike) sb.write('&dns_type=${_enc(dnsType, '', true)}');
     if ((isDns || type == vayT) && resolver.isNotEmpty) sb.write('&resolver=${_enc(resolver, '', true)}');
     if (host.isNotEmpty && !isSocks5) sb.write('&host=${_enc(host, '', true)}');
@@ -323,6 +353,7 @@ class Profile {
     p.type = map['type'] ?? wsT;
     if (p.type == 'vdns') p.type = vayT;
     p.proto = map['proto'] ?? 'vless'; p.net = map['net'] ?? 'tcp'; p.pubkey = map['pubkey'] ?? '';
+    p.ports = (map['ports'] ?? '').trim(); p.obfs = (map['obfs'] ?? '').trim(); p.verify = (map['name-cert-verify'] ?? '').trim();
     if (portStr.isEmpty) {
       p.port = p.isDnsLike ? 53 : p.isSocks5 ? 1080 : sec == 'tls' ? 443 : 80;
     } else {

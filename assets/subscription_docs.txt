@@ -113,7 +113,7 @@ SECRET and NAME are percent-encoded. Keys are case sensitive, unknown keys are i
 Every key is optional (defaults below). IPv6 address: ajk://SECRET@[2001:db8::1]:443?...
 
 key        values / meaning
-type       ws (default) | xhttp | grpc | httpupgrade | dns | dns2 | vdns | socks5 | v2ray
+type       ws (default) | xhttp | grpc | httpupgrade | udp | dns | dns2 | vdns | socks5 | v2ray
            ("vaydns" is the same as "vdns"; v2ray is made by the app from vless:// / vmess://, see V2RAY)
 security   none (default) | tls
 path       URL path, default /ajk (a leading / is added). grpc: the service name. Not used by dns, dns2, vdns, socks5.
@@ -132,6 +132,9 @@ dns_type   record type (aliases: dnsrecord, record, qtype). Default txt.
            dns / dns2: txt (text, 16) | dnskey (key, 48) | null (raw, 10)
            vdns: txt | null | cname | ns | mx | srv | a | aaaa | caa
 pubkey     vdns only, REQUIRED: server Noise public key, 64 hex characters.
+ports      udp only: the server's port range, e.g. 20000-20199 or 1-65535 (missing = only PORT).
+obfs       udp only: obfuscation password of the inbound (from your panel).
+name-cert-verify  udp only: name the server must confirm at login (missing = not checked).
 proto      v2ray only: vless | vmess
 net        v2ray only: tcp | ws | grpc | httpupgrade | xhttp (splithttp)
 lock       1 = locked profile: host / secret / settings hidden, no edit / copy / share. (&lock=1)
@@ -149,6 +152,8 @@ xhttp         XHTTP (split HTTP). security none or tls. No proxy.
 grpc          gRPC. path = service name (path=%2F or empty = no service name). If path is missing the default /ajk is used as the
               service name, so always write path for grpc. security none or tls. No proxy.
 httpupgrade   HTTP/1.1 Upgrade then raw stream. security none or tls. No proxy.
+udp           Real UDP, always encrypted (rpanel: inbound type UDP). security MUST be none. ADDRESS = server IP or domain (not behind a
+              CDN), PORT = first port, ports = the whole range, obfs = the inbound's password. iOS app 1.4.30+.
 dns           AJKDNS over DNS records. security MUST be none. host = delegated zone (e.g. t.example.com), REQUIRED.
               ADDRESS:PORT = the resolver the app sends UDP to (or give resolver=). dns_type txt | dnskey | null.
 dns2          AJKDNS2, no owned domain / NS record. security MUST be none. ADDRESS:PORT = the server's own IP (dialled directly).
@@ -188,6 +193,7 @@ httpupgrade  ajk://SECRET@host.example.com:80?type=httpupgrade&security=none&pat
 dns          ajk://SECRET@8.8.8.8:53?type=dns&security=none&host=t.example.com&dns_type=txt#DNS
 dns2         ajk://SECRET@203.0.113.10:53?type=dns2&security=none&host=4pfmxecr&dns_type=txt#DNS2
 vdns         ajk://SECRET@203.0.113.10:53?type=vdns&security=none&host=t.example.com&pubkey=<64 hex>&resolver=tls%3A%2F%2F1.1.1.1%3A853#VDNS
+udp          ajk://SECRET@203.0.113.10:20000?type=udp&security=none&ports=20000-20199&obfs=PASSWORD#UDP
 socks5       ajk://user%3Apassword@proxy.example.com:1080?type=socks5&security=none#SOCKS5
 locked, one device, 30 days:  add  &lock=1&uuid=AJK-XXXX-XXXX-XXXX-XXXX&exp=<unix>  (or encrypt it, see ajk://L2.)
 

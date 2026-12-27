@@ -22,12 +22,12 @@ class EditServerSheet extends StatefulWidget {
 }
 
 class _EditServerState extends State<EditServerSheet> {
-  static const types = [Profile.wsT, Profile.xhttpT, Profile.dnsT, Profile.dns2T, Profile.socks5T, Profile.grpcT, Profile.upgradeT, Profile.vayT, Profile.v2T];
-  static const families = [[0, 1, 5, 6], [2, 3, 7], [4], [8]];
+  static const types = [Profile.wsT, Profile.xhttpT, Profile.dnsT, Profile.dns2T, Profile.socks5T, Profile.grpcT, Profile.upgradeT, Profile.vayT, Profile.v2T, Profile.udpT];
+  static const families = [[0, 1, 5, 6], [2, 3, 7], [4], [8], [9]];
   static const netLabels = [['WS', 'XHTTP', 'gRPC', 'HTTPUPGRADE'], ['DNS', 'DNS2', 'VDNS']];
   static const v2Protos = ['vless', 'vmess'], v2Nets = ['tcp', 'ws', 'grpc', 'httpupgrade', 'xhttp'];
   int proto = 0, v2net = 0;
-  final pubkey = TextEditingController();
+  final pubkey = TextEditingController(), ports = TextEditingController(), obfs = TextEditingController(), verify = TextEditingController();
   int get family => families.indexWhere((f) => f.contains(type));
   final name = TextEditingController(), address = TextEditingController(), port = TextEditingController(), secret = TextEditingController(),
       path = TextEditingController(), host = TextEditingController(), sni = TextEditingController(), resolver = TextEditingController(),
@@ -37,7 +37,7 @@ class _EditServerState extends State<EditServerSheet> {
   bool _autoProxy = true, _autoPayload = true, _autoHost = true, _autoSni = true;
 
   /// TLS + ws / xhttp / grpc / httpupgrade: a domain typed in Host or SNI is copied to the other empty (or auto-filled) field.
-  bool get _hostSniActive => sec == 1 && !isDnsLike && !isSocks && (type != 8 || v2net != 0);
+  bool get _hostSniActive => sec == 1 && !isDnsLike && !isSocks && !isUdp && (type != 8 || v2net != 0);
   void _hostEdited(String v) {
     _autoHost = false;
     if (_hostSniActive && Profile.isDomain(v) && (sni.text.trim().isEmpty || _autoSni)) { sni.text = v.trim(); _autoSni = true; }
@@ -56,6 +56,8 @@ class _EditServerState extends State<EditServerSheet> {
 
   bool get isDnsLike => type == 2 || type == 3 || type == 7;
   bool get isSocks => type == 4;
+  /// UDP: address, port range, secret and the inbound's password; always encrypted, so no TLS.
+  bool get isUdp => type == 9;
 
   @override
   void initState() {
@@ -64,8 +66,9 @@ class _EditServerState extends State<EditServerSheet> {
     if (e != null) {
       final p = e.profile;
       name.text = p.name; address.text = p.address; port.text = '${p.port}'; secret.text = p.secret; path.text = p.path; host.text = p.host;
+      ports.text = p.isUdp ? (p.ports.isEmpty ? '${p.port}' : p.ports) : ''; obfs.text = p.obfs; verify.text = p.verify;
       pubkey.text = p.pubkey; proto = v2Protos.indexOf(p.proto).clamp(0, 1); v2net = v2Nets.indexOf(p.net).clamp(0, 4);
-      sni.text = p.sni; resolver.text = p.resolver; type = types.indexOf(p.type).clamp(0, 8); sec = p.isTls ? 1 : 0;
+      sni.text = p.sni; resolver.text = p.resolver; type = types.indexOf(p.type).clamp(0, 9); sec = p.isTls ? 1 : 0;
       dnsRec = p.dnsType == 'dnskey' ? 1 : p.dnsType == 'null' ? 2 : 0; insecure = p.insecure; customDns = p.resolver.isNotEmpty;
       proxyOn = p.hasProxy; proxy.text = p.proxy; payload.text = p.payload;
       _autoProxy = !p.hasProxy || p.proxy == Profile.autoProxy(p.address);
@@ -76,7 +79,8 @@ class _EditServerState extends State<EditServerSheet> {
 
   void _typeChanged(int i) => setState(() {
         type = i;
-        if (isDnsLike || isSocks) { sec = 0; proxyOn = false; }
+        if (isDnsLike || isSocks || isUdp) { sec = 0; proxyOn = false; }
+        if (isUdp && ports.text.trim().isEmpty) ports.text = '1-65535';
         if (isDnsLike && (port.text == '80' || port.text == '443')) port.text = '53';
         if (isSocks && (port.text == '80' || port.text == '443' || port.text == '53')) port.text = '1080';
         if (!isDnsLike && !isSocks && port.text == '53') port.text = sec == 1 ? '443' : '80';
@@ -91,17 +95,18 @@ class _EditServerState extends State<EditServerSheet> {
   Profile? _build() {
     final p = Profile();
     p.name = name.text.trim(); p.address = address.text.trim(); p.port = int.tryParse(port.text.trim()) ?? 0;
-    p.secret = secret.text; p.type = types[type]; p.security = (isDnsLike || isSocks) ? 'none' : (sec == 1 ? 'tls' : 'none');
+    p.secret = secret.text; p.type = types[type]; p.security = (isDnsLike || isSocks || isUdp) ? 'none' : (sec == 1 ? 'tls' : 'none');
     p.path = path.text.trim().isEmpty ? '/ajk' : path.text.trim(); p.host = host.text.trim(); p.sni = sni.text.trim();
     p.proto = v2Protos[proto]; p.net = v2Nets[v2net]; p.pubkey = type == 7 ? pubkey.text.trim() : '';
     p.dnsType = dnsRec == 1 ? 'dnskey' : dnsRec == 2 ? 'null' : 'txt'; p.resolver = ((type == 2 || type == 7) && customDns) ? resolver.text.trim() : '';
+    if (isUdp) { p.ports = ports.text.trim().isEmpty ? '1-65535' : ports.text.trim(); p.obfs = obfs.text.trim(); p.verify = verify.text.trim(); p.path = '/ajk'; p.host = ''; p.sni = ''; p.port = 1; }
     p.insecure = p.isTls && insecure;
     if (proxyOn && p.proxyAllowed) { p.proxy = proxy.text.trim(); p.payload = payload.text; }
     final old = widget.entry?.profile;
     if (old != null) { p.hostcdn = old.hostcdn; p.exp = old.exp; p.bind = old.bind; p.lock = old.lock; }
     p.autoFillHostSni();
-    if (host.text.trim() != p.host) host.text = p.host;
-    if (sni.text.trim() != p.sni) sni.text = p.sni;
+    if (!isUdp && host.text.trim() != p.host) host.text = p.host;
+    if (!isUdp && sni.text.trim() != p.sni) sni.text = p.sni;
     try { p.validate(); setState(() => err = null); return p; }
     catch (e) { setState(() => err = e is FormatException ? e.message : '$e'); return null; }
   }
@@ -109,7 +114,7 @@ class _EditServerState extends State<EditServerSheet> {
   @override
   Widget build(BuildContext c) {
     final p = c.pal;
-    final isWs = type == 0, tls = sec == 1 && !isDnsLike && !isSocks;
+    final isWs = type == 0, tls = sec == 1 && !isDnsLike && !isSocks && !isUdp;
     final hostLabel = type == 2 ? 'Host (delegated zone, e.g. t.example.com)' : type == 3 ? 'Tag (3-16 lowercase letters/digits)' : 'Host header (CDN / fronting)';
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       sheetTitle(c, widget.entry == null ? 'Add server' : 'Edit server'),
@@ -117,19 +122,21 @@ class _EditServerState extends State<EditServerSheet> {
       Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(flex: 10, child: Field(isDnsLike ? 'Server IP / resolver' : 'Address', address, hint: 'example.com', type: TextInputType.url, onChanged: (_) => setState(_syncAuto))),
         const SizedBox(width: 10),
-        Expanded(flex: 6, child: Field('Port', port, hint: '443', type: TextInputType.number)),
+        Expanded(flex: 6, child: isUdp ? Field('UDP ports', ports, hint: '1-65535') : Field('Port', port, hint: '443', type: TextInputType.number)),
       ]),
       Field(isSocks ? 'Username:password (empty = no login)' : 'Secret', secret),
+      if (isUdp) Field('Obfuscation password', obfs, hint: 'from your server'),
+      if (isUdp) Field('Name to verify (name-cert-verify)', verify, hint: 'empty = not checked'),
       Row(crossAxisAlignment: CrossAxisAlignment.start, children: [                       // Network is the widest ("HTTPUPGRADE")
         Expanded(flex: 100, child: Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(L.t('Transport'), style: TextStyle(color: p.mut, fontSize: 12))),
-          SelectField(items: const ['AJK', 'DNS', 'SOCKS5', 'V2RAY'], sel: family, onChanged: (i) => _typeChanged(families[i][0])),
+          SelectField(items: const ['AJK', 'DNS', 'SOCKS5', 'V2RAY', 'UDP'], sel: family, onChanged: (i) => _typeChanged(families[i][0])),
         ]))),
         if (family < 2) ...[const SizedBox(width: 10), Expanded(flex: 135, child: Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(L.t('Network'), style: TextStyle(color: p.mut, fontSize: 12))),
           SelectField(items: netLabels[family], sel: families[family].indexOf(type), onChanged: (i) => _typeChanged(families[family][i])),
         ])))],
-        if (!isDnsLike && !isSocks) ...[const SizedBox(width: 10), Expanded(flex: 100, child: Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (!isDnsLike && !isSocks && !isUdp) ...[const SizedBox(width: 10), Expanded(flex: 100, child: Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(L.t('Security'), style: TextStyle(color: p.mut, fontSize: 12))),
           SelectField(items: const ['None', 'TLS'], sel: sec, onChanged: (i) => setState(() {
             sec = i; if (i == 1) { proxyOn = false; if (port.text == '80') port.text = '443'; _fillHostSni(); } else if (port.text == '443') { port.text = '80'; }
@@ -150,8 +157,8 @@ class _EditServerState extends State<EditServerSheet> {
         Expanded(child: Field('Custom DNS resolver (host:port)', resolver, hint: '8.8.8.8:53')),
         Padding(padding: const EdgeInsets.only(left: 12, bottom: 6), child: AjkSwitch(value: customDns, onChanged: (v) => setState(() => customDns = v))),
       ])),
-      if (!isDnsLike && !isSocks) Field('Path', path, hint: '/ajk'),
-      if (!isSocks) Field(hostLabel, host, hint: isDnsLike ? '' : 'CDN / fronting', onChanged: _hostEdited),
+      if (!isDnsLike && !isSocks && !isUdp) Field('Path', path, hint: '/ajk'),
+      if (!isSocks && !isUdp) Field(hostLabel, host, hint: isDnsLike ? '' : 'CDN / fronting', onChanged: _hostEdited),
       if (tls) Field('TLS server name (SNI)', sni, hint: 'TLS server name', onChanged: _sniEdited),
       if (isWs && sec == 0) RowCard(margin: const EdgeInsets.only(top: 14), child: Row(children: [
         Expanded(child: Text(L.t('Proxy'), style: TextStyle(color: p.tx, fontSize: 14))),
